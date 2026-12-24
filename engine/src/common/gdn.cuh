@@ -41,9 +41,54 @@ __global__ void conv_state_kernel(const float* qkv, int ld, float* state, int T)
 constexpr int kCols = 32, kGroups = 8;
 // (st_in / st_out: the state before / after the T tokens; the same pointer updates it in place; st_out null: not
 // written.)
-template <class M, bool kOut = true>
+template <class St>
+__device__ __forceinline__ float ssm_round(float v);
+template <>
+__device__ __forceinline__ float ssm_round<float>(float v) {
+  return v;
+}
+template <>
+__device__ __forceinline__ float ssm_round<__half>(float v) {
+  return __half2float(__float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)));
+}
+template <>
+__device__ __forceinline__ float ssm_round<__nv_bfloat16>(float v) {
+  return __bfloat162float(__float2bfloat16_rn(v));
+}
+
+template <class St>
+__device__ __forceinline__ float ssm_load(const St* p);
+template <>
+__device__ __forceinline__ float ssm_load<float>(const float* p) {
+  return *p;
+}
+template <>
+__device__ __forceinline__ float ssm_load<__half>(const __half* p) {
+  return __half2float(*p);
+}
+template <>
+__device__ __forceinline__ float ssm_load<__nv_bfloat16>(const __nv_bfloat16* p) {
+  return __bfloat162float(*p);
+}
+
+template <class St>
+__device__ __forceinline__ void ssm_store(St* p, float v);
+template <>
+__device__ __forceinline__ void ssm_store<float>(float* p, float v) {
+  *p = v;
+}
+template <>
+__device__ __forceinline__ void ssm_store<__half>(__half* p, float v) {
+  *p = __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f));
+}
+template <>
+__device__ __forceinline__ void ssm_store<__nv_bfloat16>(__nv_bfloat16* p, float v) {
+  *p = __float2bfloat16_rn(v);
+}
+
+template <class M, bool kOut = true, class St = float>
 __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* k, const float* v, const float* g,
-                                                   const float* beta, int T, const float* st_in, float* st_out,
+                                                   const float* beta, int T, const St* st_in, St* st_out,
                                                    float* o) {
   constexpr int kRows = M::kKDim / kGroups;
   int h = blockIdx.x, c0 = blockIdx.y * kCols;
@@ -51,14 +96,14 @@ __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* 
   int kh = h / (M::kVHeads / M::kKHeads);
   __shared__ float sk[M::kKDim], sq[M::kKDim], pk[kGroups][kCols], pq[kGroups][kCols], sdelta[kCols];
   float S[kRows];
-  const float* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
+  const St* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-  for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M::kVDim + c0 + c];
+  for (int i = 0; i < kRows; i++) S[i] = ssm_load(st + (r * kRows + i) * M::kVDim + c0 + c);
   for (int t = 0; t < T; t++) {
     __syncthreads();
     if (threadIdx.x < M::kKDim)
       sk[threadIdx.x] = k[(int64_t(t) * M::kKHeads + kh) * M::kKDim + threadIdx.x];
-    else
+    else if constexpr (kOut)
       sq[threadIdx.x - M::kKDim] = q[(int64_t(t) * M::kKHeads + kh) * M::kKDim + threadIdx.x - M::kKDim];
     __syncthreads();
     float decay = expf(g[int64_t(t) * M::kVHeads + h]);
@@ -67,18 +112,23 @@ __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* 
     for (int i = 0; i < kRows; i++) {
       S[i] *= decay;
       ak += S[i] * sk[r * kRows + i];
-      aq += S[i] * sq[r * kRows + i];
+      if constexpr (kOut) aq += S[i] * sq[r * kRows + i];
     }
     pk[r][c] = ak;
-    pq[r][c] = aq;
+    if constexpr (kOut) pq[r][c] = aq;
     __syncthreads();
     if (r == 0) {
       float kv = 0.f, qv = 0.f, kq = 0.f;
 #pragma unroll
-      for (int i = 0; i < kGroups; i++) kv += pk[i][c], qv += pq[i][c];
+      for (int i = 0; i < kGroups; i++) {
+        kv += pk[i][c];
+        if constexpr (kOut) qv += pq[i][c];
+      }
+      if constexpr (kOut) {
 #pragma unroll
-      for (int i = 0; i < M::kKDim / 32; i++) kq += sk[c + 32 * i] * sq[c + 32 * i];
-      for (int s = 16; s > 0; s >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, s);
+        for (int i = 0; i < M::kKDim / 32; i++) kq += sk[c + 32 * i] * sq[c + 32 * i];
+        for (int s = 16; s > 0; s >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, s);
+      }
       int64_t vi = (int64_t(t) * M::kVHeads + h) * M::kVDim + c0 + c;
       float d = (v[vi] - kv) * beta[int64_t(t) * M::kVHeads + h];
       sdelta[c] = d;
@@ -87,38 +137,38 @@ __device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* 
     __syncthreads();
     float d = sdelta[c];
 #pragma unroll
-    for (int i = 0; i < kRows; i++) S[i] += sk[r * kRows + i] * d;
+    for (int i = 0; i < kRows; i++) S[i] = ssm_round<St>(S[i] + sk[r * kRows + i] * d);
   }
   if (!st_out) return;  // (the output only: a batched step's verify, its commit replays)
-  float* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
+  St* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-  for (int i = 0; i < kRows; i++) so[(r * kRows + i) * M::kVDim + c0 + c] = S[i];
+  for (int i = 0; i < kRows; i++) ssm_store(so + (r * kRows + i) * M::kVDim + c0 + c, S[i]);
 }
 
-template <class M>
+template <class M, class St = float>
 __global__ void __launch_bounds__(256) gdn_recurrent_kernel(const float* q, const float* k, const float* v,
-                                                            const float* g, const float* beta, int T, float* state,
+                                                            const float* g, const float* beta, int T, St* state,
                                                             float* o) {
   pdl_trigger();
   pdl_wait();
-  gdn_recurrent_body<M>(q, k, v, g, beta, T, state, state, o);
+  gdn_recurrent_body<M, true, St>(q, k, v, g, beta, T, state, state, o);
 }
 
 // The same, out of place, for several layers at once (blockIdx.z: layer z of arrays strided by `stride` values
 // for the state, the q / k / v / g / beta inputs `in_stride` tokens apart per layer; the output o with one layer
 // only): speculative verify keeps the committed state and replays the accepted tokens.
-template <class M, bool kOut>
+template <class M, bool kOut, class St = float>
 __global__ void __launch_bounds__(256) gdn_recurrent_to_kernel(const float* q, const float* k, const float* v,
                                                                const float* g, const float* beta, int T,
-                                                               int64_t in_stride, const float* st_in, float* st_out,
+                                                               int64_t in_stride, const St* st_in, St* st_out,
                                                                int64_t stride, float* o) {
   pdl_trigger();
   pdl_wait();
   const int64_t z = blockIdx.z;
   const int64_t tk = z * in_stride;  // tokens before this layer's inputs
-  gdn_recurrent_body<M, kOut>(q + tk * M::kKHeads * M::kKDim, k + tk * M::kKHeads * M::kKDim,
-                              v + tk * M::kVHeads * M::kVDim, g + tk * M::kVHeads, beta + tk * M::kVHeads, T,
-                              st_in + z * stride, st_out + z * stride, o);
+  gdn_recurrent_body<M, kOut, St>(q + tk * M::kKHeads * M::kKDim, k + tk * M::kKHeads * M::kKDim,
+                                  v + tk * M::kVHeads * M::kVDim, g + tk * M::kVHeads, beta + tk * M::kVHeads, T,
+                                  st_in + z * stride, st_out + z * stride, o);
 }
 
 // Prefill prep in one pass: block (token, y) of 256 threads. y < 16: key head y, threads 0-127 its q
@@ -462,9 +512,9 @@ __global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_
   }
 }
 
-template <class M>
+template <class M, class St = float>
 __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk_kernel(const float* u, int T, int off, int nc,
-                                                                     ChunkWs ws, float* state, float* o) {
+                                                                     ChunkWs ws, St* state, float* o) {
   pdl_trigger();
   pdl_wait();
   extern __shared__ __align__(128) uint8_t chk_smem[];
@@ -513,11 +563,11 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk_kernel(const float
 
   // S^T fragments: rows = state columns n0 + r0 (+8), cols = dk.
   float s[M::kKDim / 8][4];
-  float* st = state + int64_t(h) * M::kKDim * M::kVDim;
+  St* st = state + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
   for (int nt = 0; nt < M::kKDim / 8; nt++)
 #pragma unroll
-    for (int e = 0; e < 4; e++) s[nt][e] = st[(nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2)];
+    for (int e = 0; e < 4; e++) s[nt][e] = ssm_load(st + (nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2));
 
   for (int c = 0; c < nc; c++) {
     const int t0 = c * kCh - off;
@@ -623,16 +673,16 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk_kernel(const float
 #pragma unroll
   for (int nt = 0; nt < M::kKDim / 8; nt++)
 #pragma unroll
-    for (int e = 0; e < 4; e++) st[(nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2)] = s[nt][e];
+    for (int e = 0; e < 4; e++) ssm_store(st + (nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2), s[nt][e]);
 }
 
 
 // gdn_chunk2_kernel (QJET_GDN_CHUNK=2, the default), the grid of gdn_chunk_kernel, with A from the kFold prep:
 //   Y^T = S^T K^T,  X^T = V^T diag(beta) - Y^T diag(beta e^gamma),  delta^T = X^T A^T,
 // then O^T and S^T as in gdn_chunk_kernel. The next chunk's Q, K, A, M and decays load during this one.
-template <class M>
+template <class M, class St = float>
 __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const float* v, int T, int off, int nc,
-                                                                      ChunkWs ws, float* state, float* o) {
+                                                                      ChunkWs ws, St* state, float* o) {
   pdl_trigger();
   pdl_wait();
   extern __shared__ __align__(128) uint8_t chk_smem[];
@@ -667,11 +717,11 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const floa
   issue(0);
 
   float s[M::kKDim / 8][4];  // S^T fragments: rows = state columns n0 + r0 (+8), cols = dk
-  float* st = state + int64_t(h) * M::kKDim * M::kVDim;
+  St* st = state + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
   for (int nt = 0; nt < M::kKDim / 8; nt++)
 #pragma unroll
-    for (int e = 0; e < 4; e++) s[nt][e] = st[(nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2)];
+    for (int e = 0; e < 4; e++) s[nt][e] = ssm_load(st + (nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2));
 
   for (int c = 0; c < nc; c++) {
     issue(c + 1);
@@ -808,7 +858,7 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const floa
 #pragma unroll
   for (int nt = 0; nt < M::kKDim / 8; nt++)
 #pragma unroll
-    for (int e = 0; e < 4; e++) st[(nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2)] = s[nt][e];
+    for (int e = 0; e < 4; e++) ssm_store(st + (nt * 8 + c2 + (e & 1)) * M::kVDim + n0 + r0 + 8 * (e / 2), s[nt][e]);
 }
 
 // ---------------------------------------------------------------- decode (T = 1) and verify (T <= 8)
@@ -1346,30 +1396,43 @@ void gdn_prep(const float* qkv, int ld, float* conv_state, const bf16* conv_w, c
   Q27_CUDA(cudaGetLastError());
 }
 
+template <class M, class St>
+void gdn_recurrent_t(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                     St* state, float* o, cudaStream_t s) {
+  if (T == 0) return;
+  launch_pdl(gdn_recurrent_kernel<M, St>, dim3(dim3(M::kVHeads, M::kVDim / kCols)), dim3(256), 0, s, q, k, v, g, beta, T, state, o);
+  Q27_CUDA(cudaGetLastError());
+}
+
 template <class M>
 void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                    float* state, float* o, cudaStream_t s) {
-  if (T == 0) return;
-  launch_pdl(gdn_recurrent_kernel<M>, dim3(dim3(M::kVHeads, M::kVDim / kCols)), dim3(256), 0, s, q, k, v, g, beta, T, state, o);
-  Q27_CUDA(cudaGetLastError());
+  gdn_recurrent_t<M, float>(q, k, v, g, beta, T, state, o, s);
 }
 
 // gdn_recurrent from st_in into st_out for `layers` layers (see gdn_recurrent_to_kernel; o: null, or the output
 // of a single layer).
-template <class M>
-void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s) {
+template <class M, class St>
+void gdn_recurrent_to_t(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                        int64_t in_stride, const St* st_in, St* st_out, int64_t stride, int layers, float* o,
+                        cudaStream_t s) {
   if (T == 0 || layers == 0) return;
   Q27_CHECK(!o || layers == 1, "gdn_recurrent_to: the output of one layer only");
   const dim3 grid(M::kVHeads, M::kVDim / kCols, layers);
   if (o)
-    launch_pdl(gdn_recurrent_to_kernel<M, true>, grid, dim3(256), 0, s, q, k, v, g, beta, T, in_stride, st_in, st_out,
+    launch_pdl(gdn_recurrent_to_kernel<M, true, St>, grid, dim3(256), 0, s, q, k, v, g, beta, T, in_stride, st_in, st_out,
                stride, o);
   else
-    launch_pdl(gdn_recurrent_to_kernel<M, false>, grid, dim3(256), 0, s, q, k, v, g, beta, T, in_stride, st_in, st_out,
+    launch_pdl(gdn_recurrent_to_kernel<M, false, St>, grid, dim3(256), 0, s, q, k, v, g, beta, T, in_stride, st_in, st_out,
                stride, o);
   Q27_CUDA(cudaGetLastError());
+}
+
+template <class M>
+void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
+                      cudaStream_t s) {
+  gdn_recurrent_to_t<M, float>(q, k, v, g, beta, T, in_stride, st_in, st_out, stride, layers, o, s);
 }
 
 template <class M>
@@ -1379,16 +1442,16 @@ size_t gdn_chunk_ws_bytes(int T) {
                size_t(M::kVHeads) * kDecN * kCh * 4);
 }
 
-template <class M>
-void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
-                 float* state, float* o, void* ws, cudaStream_t s) {
+template <class M, class St>
+void gdn_chunked_t(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
+                   St* state, float* o, void* ws, cudaStream_t s) {
   if (T == 0) return;
   static bool init = [] {
     Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_prep_kernel<M, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kChPrepSmem<M>));
     Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_prep_kernel<M, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kChPrep2Smem<M>));
 
-    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, kChSmem<M>));
-    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem<M>));
+    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk_kernel<M, St>, cudaFuncAttributeMaxDynamicSharedMemorySize, kChSmem<M>));
+    Q27_CUDA(cudaFuncSetAttribute(gdn_chunk2_kernel<M, St>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem<M>));
     return true;
   }();
   (void)init;
@@ -1401,7 +1464,7 @@ void gdn_chunked(const float* q, const float* k, float* v, const float* g, const
     launch_pdl(gdn_chunk_prep_kernel<M, true>, dim3(nc, M::kVHeads), dim3(kChPrepThreads), kChPrep2Smem<M>, s, q, k, v, g, beta,
                T, off, w);
     Q27_CUDA(cudaGetLastError());
-    launch_pdl(gdn_chunk2_kernel<M>, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kCh2Smem<M>, s,
+    launch_pdl(gdn_chunk2_kernel<M, St>, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kCh2Smem<M>, s,
                static_cast<const float*>(v), T, off, nc, w, state, o);
     Q27_CUDA(cudaGetLastError());
     return;
@@ -1409,9 +1472,15 @@ void gdn_chunked(const float* q, const float* k, float* v, const float* g, const
   launch_pdl(gdn_chunk_prep_kernel<M, false>, dim3(nc, M::kVHeads), dim3(kChPrepThreads), kChPrepSmem<M>, s, q, k, v, g, beta,
              T, off, w);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(gdn_chunk_kernel<M>, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kChSmem<M>, s,
+  launch_pdl(gdn_chunk_kernel<M, St>, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kChSmem<M>, s,
              static_cast<const float*>(v), T, off, nc, w, state, o);
   Q27_CUDA(cudaGetLastError());
+}
+
+template <class M>
+void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
+                 float* state, float* o, void* ws, cudaStream_t s) {
+  gdn_chunked_t<M, float>(q, k, v, g, beta, T, pos0, state, o, ws, s);
 }
 
 template <class M>

@@ -560,7 +560,8 @@ class Qwen4Model {
   void drop_pending();  // an uncommitted verify block is dropped (pos_d_ back to pos_)
   bool graphs_off() const;
   float* conv_st(int gi, int c) { return conv_all_[c] + size_t(gi) * kConvSt; }
-  float* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * kSsmSt; }
+  size_t ssm_layer_bytes() const { return kSsmSt * (ssm_type_ == qw4::SsmType::kF32 ? 4 : 2); }
+  void* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * ssm_layer_bytes(); }
   // -> x_ (sub-layer input, also in xq_), lo_ (inject logits); normed: xn_ / xq_ hold the RMSNorm already.
   void hc_pre(const Layer& L, bool attn, int T, bool normed);
   // One token: a residual update fused into hc down, then hc_up_fused. y: the dense output (y_), or the experts'
@@ -585,8 +586,9 @@ class Qwen4Model {
   // and delta-rule [gdn layer][32][128][128], PLE history [8192][9] and the last two ids.
   static constexpr size_t kConvSt = size_t(M::kConvDim) * (M::kConvK - 1);
   static constexpr size_t kSsmSt = size_t(M::kVHeads) * M::kKDim * M::kVDim;
+  qw4::SsmType ssm_type_ = qw4::SsmType::kF32;
   float* conv_all_[2] = {};
-  float* ssm_all_[2] = {};
+  uint8_t* ssm_all_[2] = {};
   float* ple_hist_[2] = {};
   int32_t* ple_prev_[2] = {};
   int par_ = 0;

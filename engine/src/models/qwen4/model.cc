@@ -23,17 +23,7 @@
 namespace q27 {
 
 template <class Mt>
-void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s);
-template <class Mt>
 size_t gdn_chunk_ws_bytes(int T);
-template <class Mt>
-void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
-                 float* state, float* o, void* ws, cudaStream_t s);
-template <class Mt>
-void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                   float* state, float* o, cudaStream_t s);
 
 namespace {
 
@@ -1586,11 +1576,18 @@ void Qwen4Model::alloc_buffers() {
   }
   // A batched step has at most kLaneSlot rows per lane. Single steps can use kSpecMax.
   vrows_ = std::min(batch_rows_, int(kSpecMax) * nlanes_);
+  // QWEN4_SSM_DTYPE: GDN recurrent state storage dtype (fp32 default, opt-in fp16/bf16).
+  if (const char* e = getenv("QWEN4_SSM_DTYPE"); e && *e) {
+    if (!strcmp(e, "fp32") || !strcmp(e, "f32")) ssm_type_ = qw4::SsmType::kF32;
+    else if (!strcmp(e, "fp16") || !strcmp(e, "f16")) ssm_type_ = qw4::SsmType::kF16;
+    else if (!strcmp(e, "bf16")) ssm_type_ = qw4::SsmType::kBf16;
+    else Q27_CHECK(false, "QWEN4_SSM_DTYPE must be fp32, fp16, or bf16");
+  }
   const int GL = M::kGdnLayers, V = vrows_;
   dtag(kPoolState, "GDN and n-gram state");
   for (int c = 0; c < 2; c++) {
     conv_all_[c] = dalloc_t<float>(GL * kConvSt);
-    ssm_all_[c] = dalloc_t<float>(GL * kSsmSt);
+    ssm_all_[c] = dalloc_t<uint8_t>(GL * ssm_layer_bytes());
     ple_hist_[c] = dalloc_t<float>(size_t(kHD) * M::kPleHist);
     ple_prev_[c] = dalloc_t<int32_t>(2);
   }
@@ -1744,8 +1741,10 @@ void Qwen4Model::alloc_buffers() {
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
   static const char* kKvNames[] = {"f16", "fp8", "nvfp4", "fp8k_nvfp4v"};
   static const char* kIdxNames[] = {"fp32", "bf16", "fp8"};
-  log("qwen4: ready, max_tokens %d, KV %s, indexer keys %s, prefill chunk %d, %.2f GiB of VRAM free", max_tokens_,
-      kKvNames[int(kv_type_)], kIdxNames[int(idx_type_)], chunk_, fr / 1073741824.0);
+  static const char* kSsmNames[] = {"fp32", "fp16", "bf16"};
+  log("qwen4: ready, max_tokens %d, KV %s, indexer keys %s, SSM %s, prefill chunk %d, %.2f GiB of VRAM free",
+      max_tokens_, kKvNames[int(kv_type_)], kIdxNames[int(idx_type_)], kSsmNames[int(ssm_type_)], chunk_,
+      fr / 1073741824.0);
 }
 
 namespace {
@@ -2033,7 +2032,7 @@ void Qwen4Model::reset() {
   mm_clear();
   const int c = par_;
   Q27_CUDA(cudaMemsetAsync(conv_all_[c], 0, M::kGdnLayers * kConvSt * 4, s_));
-  Q27_CUDA(cudaMemsetAsync(ssm_all_[c], 0, M::kGdnLayers * kSsmSt * 4, s_));
+  Q27_CUDA(cudaMemsetAsync(ssm_all_[c], 0, M::kGdnLayers * ssm_layer_bytes(), s_));
   Q27_CUDA(cudaMemsetAsync(ple_hist_[c], 0, size_t(kHD) * M::kPleHist * 4, s_));
   const int32_t eos[2] = {M::kPleEos, M::kPleEos};
   Q27_CUDA(cudaMemcpyAsync(ple_prev_[c], eos, 8, cudaMemcpyHostToDevice, s_));
@@ -2229,8 +2228,8 @@ void Qwen4Model::gdn(int i, int T) {
           *b = vb_ + (gi * V + r) * M::kVHeads;
     qw4::gdn_prep(qkvz_ + r * kGdnIn, kGdnIn, conv_st(gi, c), conv_st(gi, 1 - c), vraw_ + (gi * V + r) * M::kConvDim,
                   L.conv_w, qkvz_ + r * kGdnIn + kQkvz, kGdnIn, L.ssm_a, L.dt, k, q, kk, v, g, b, s_);
-    gdn_recurrent_to<M>(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
-                        go_ + r * M::kVHeads * M::kVDim, s_);
+    qw4::gdn_recurrent_to(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
+                          go_ + r * M::kVHeads * M::kVDim, ssm_type_, s_);
   };
   if (lanes_on_) {  // Single-row lanes update SSM in place. Conv is in place only for an all-anchor batch.
     qw4::GdnLanes gl{};
@@ -2243,17 +2242,17 @@ void Qwen4Model::gdn(int i, int T) {
           *v = vv_ + gi * V * M::kVHeads * M::kVDim, *g = vg_ + gi * V * M::kVHeads, *b = vb_ + gi * V * M::kVHeads;
     qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
                         qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, kk, v, g, b, s_);
-    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_, lanes_in_place_);
+    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_, lanes_in_place_, ssm_type_);
   } else if (spec_) {
     keep(0, T);
   } else if (T <= 4) {
     qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, c), nullptr, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
                   L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
-    gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, s_);
+    qw4::gdn_recurrent(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, ssm_type_, s_);
   } else {
     qw4::gdn_conv_split(qkvz_, kGdnIn, conv_st(gi, c), L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_,
                         gv_, gg_, gbeta_, s_);
-    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_);
+    qw4::gdn_chunked(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, ssm_type_, s_);
   }
   qw4::gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, xq_, xds_, s_);
   mm(L.ssm_out, T, y_);
@@ -2708,7 +2707,8 @@ void Qwen4Model::commit_body(int n) {
   const int GL = M::kGdnLayers, V = vrows_;
   Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_, V, n, conv_all_[c], conv_all_[1 - c], GL, s_);
-  gdn_recurrent_to<M>(vq_, vk_, vv_, vg_, vb_, n, V, ssm_all_[c], ssm_all_[1 - c], int64_t(kSsmSt), GL, nullptr, s_);
+  qw4::gdn_recurrent_to(vq_, vk_, vv_, vg_, vb_, n, V, ssm_all_[c], ssm_all_[1 - c], int64_t(kSsmSt), GL, nullptr,
+                        ssm_type_, s_);
   qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
 }
 

@@ -19,11 +19,6 @@
 
 namespace q27 {
 
-template <class Mt>
-void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s);
-
 namespace {
 using M = Qwen4_35B_A3B;
 constexpr int kHD = M::kHc * M::kHidden;
@@ -371,9 +366,9 @@ void Qwen4Model::lane_commit_body(int n) {
   const int c = par_;
   Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_ + r * M::kConvDim, V, n, conv_all_[c], conv_all_[c], GL, s_);
-  gdn_recurrent_to<M>(vq_ + r * M::kKHeads * M::kKDim, vk_ + r * M::kKHeads * M::kKDim, vv_ + r * M::kVHeads * M::kVDim,
-                      vg_ + r * M::kVHeads, vb_ + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c], int64_t(kSsmSt), GL,
-                      nullptr, s_);
+  qw4::gdn_recurrent_to(vq_ + r * M::kKHeads * M::kKDim, vk_ + r * M::kKHeads * M::kKDim, vv_ + r * M::kVHeads * M::kVDim,
+                        vg_ + r * M::kVHeads, vb_ + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c], int64_t(kSsmSt), GL,
+                        nullptr, ssm_type_, s_);
   qw4::ple_commit(ids_d_ + r, n, ple_prev_[c], ple_prev_[c], pkey_ + r * kHD, ple_hist_[c], ple_hist_[c], s_);
   if (dflash_) df_ctx_store(lrow_, n);
   if (mtp_ && mtp_keep_ && n > 1)
@@ -567,7 +562,8 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   if (!lanes_in_place_) {
     qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s_);
     fork();
-    qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
+    qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_,
+                                    ssm_type_);
     ssm_commit_pending_ = true;
   }
   // Overlap file reads with replay. The next GPU request still verifies every cache tag.

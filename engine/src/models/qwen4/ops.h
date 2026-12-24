@@ -133,18 +133,28 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
 // A batched verify's lanes, each on rows r0 .. r0 + k of the step and on its own states: gdn_prep and the delta rule
 // (gdn_recurrent_lanes, qwen4/gdn.cu; the output o only, the states not written) of every lane in one launch, with
 // the arithmetic of one launch per lane.
+enum class SsmType { kF32 = 0, kF16 = 1, kBf16 = 2 };
+
 struct GdnLanes {
   int n;
   int r0[kMaxLanes], k[kMaxLanes];
   const float* conv[kMaxLanes];  // conv state in
   float* conv_out[kMaxLanes];    // conv state out
-  float* ssm[kMaxLanes];         // delta-rule state in (and out when inplace)
+  void* ssm[kMaxLanes];          // delta-rule state in (and out when inplace)
 };
 void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba, int ldb,
                     const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta,
                     cudaStream_t s);
+void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                   void* state, float* o, SsmType stype, cudaStream_t s);
+void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                      int64_t in_stride, const void* st_in, void* st_out, int64_t stride, int layers, float* o,
+                      SsmType stype, cudaStream_t s);
+void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
+                 void* state, float* o, void* ws, SsmType stype, cudaStream_t s);
 void gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
-                         const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);
+                         const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false,
+                         SsmType stype = SsmType::kF32);
 // Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
 // (gdn_prep's raw): out = the last 3 of [in | raw[0 .. n)], in / out [layer][kConvDim][3].
 void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s);
@@ -339,7 +349,7 @@ void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, 
 struct CommitSsmLanes {
   int n;
   int r0[kMaxLanes], m[kMaxLanes];
-  float* ssm[kMaxLanes];
+  void* ssm[kMaxLanes];
 };
 struct CommitConvLanes {
   int n;
@@ -362,7 +372,8 @@ struct CommitDfLanes {
   const float* k_norm[8];  // (>= Qwen4DFlash2::kLayers)
 };
 void gdn_recurrent_commit_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
-                                int64_t in_stride, int64_t stride, int layers, const CommitSsmLanes& L, cudaStream_t s);
+                                int64_t in_stride, int64_t stride, int layers, const CommitSsmLanes& L, cudaStream_t s,
+                                SsmType stype = SsmType::kF32);
 void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s);
 void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLanes& L, cudaStream_t s);
 void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s);
