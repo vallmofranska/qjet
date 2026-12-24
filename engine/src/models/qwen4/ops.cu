@@ -310,11 +310,100 @@ __global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, 
   }
 }
 
+// 2D-tiled rowwise GEMV for batched decode (T > 8): splits rows across grid.y in tiles of kT tokens so small-N
+// projections (router N=257, idx_k N=128) saturate SMs in one launch without the 128-accumulator register pressure
+// of kT=32. Bit-identical to gemv_kernel for every (output, token).
+template <class W, int kT, int kO, bool kFull>
+__global__ void __launch_bounds__(128) gemv_2d_kernel(const float* x, int64_t ldx, const W* w, int T, int N, int K,
+                                                      float* y) {
+  pdl_trigger();
+  pdl_wait();
+  const int n0 = blockIdx.x * kO, t0 = blockIdx.y * kT;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, kq = K / 4;
+  const int nt = kFull ? kT : min(kT, T - t0);
+  float acc[kO][kT] = {};
+  for (int k = warp * kq + lane * 8; k < (warp + 1) * kq; k += 256) {
+    if constexpr (kO <= 4) {
+      float wv[kO][8];
+#pragma unroll
+      for (int o = 0; o < kO; o++)
+        if (n0 + o < N) wload<W>(w, int64_t(n0 + o) * K + k, wv[o]);
+#pragma unroll
+      for (int t = 0; t < kT; t++) {
+        if constexpr (!kFull) {
+          if (t >= nt) break;
+        }
+        const float4 a = *reinterpret_cast<const float4*>(x + int64_t(t0 + t) * ldx + k);
+        const float4 b = *reinterpret_cast<const float4*>(x + int64_t(t0 + t) * ldx + k + 4);
+#pragma unroll
+        for (int o = 0; o < kO; o++)
+          acc[o][t] += wv[o][0] * a.x + wv[o][1] * a.y + wv[o][2] * a.z + wv[o][3] * a.w + wv[o][4] * b.x +
+                       wv[o][5] * b.y + wv[o][6] * b.z + wv[o][7] * b.w;
+      }
+    } else {
+      // Load one weight row at a time so kO=8 keeps live registers low while x[t0..t0+kT-1] stays hot in L1.
+#pragma unroll
+      for (int o = 0; o < kO; o++) {
+        if (n0 + o >= N) break;
+        float wv[8];
+        wload<W>(w, int64_t(n0 + o) * K + k, wv);
+#pragma unroll
+        for (int t = 0; t < kT; t++) {
+          if constexpr (!kFull) {
+            if (t >= nt) break;
+          }
+          const float4 a = __ldg(reinterpret_cast<const float4*>(x + int64_t(t0 + t) * ldx + k));
+          const float4 b = __ldg(reinterpret_cast<const float4*>(x + int64_t(t0 + t) * ldx + k + 4));
+          acc[o][t] += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w + wv[4] * b.x + wv[5] * b.y +
+                       wv[6] * b.z + wv[7] * b.w;
+        }
+      }
+    }
+  }
+  __shared__ float red[4][kO][kT];
+#pragma unroll
+  for (int o = 0; o < kO; o++)
+#pragma unroll
+    for (int t = 0; t < kT; t++) {
+      if constexpr (!kFull) {
+        if (t >= nt) break;
+      }
+      const float v = warp_sum(acc[o][t]);
+      if (lane == 0) red[warp][o][t] = v;
+    }
+  __syncthreads();
+  for (int i = threadIdx.x; i < kO * nt; i += blockDim.x) {
+    const int o = i / nt, t = i % nt;
+    if (n0 + o < N) y[int64_t(t0 + t) * N + n0 + o] = red[0][o][t] + red[1][o][t] + red[2][o][t] + red[3][o][t];
+  }
+}
+
+template <class W, int kT, int kO>
+inline void launch_gemv_2d(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y, cudaStream_t s) {
+  const dim3 g((N + kO - 1) / kO, (T + kT - 1) / kT);
+  if (T % kT == 0)
+    launch_pdl(gemv_2d_kernel<W, kT, kO, true>, g, dim3(128), 0, s, x, ldx, w, T, N, K, y);
+  else
+    launch_pdl(gemv_2d_kernel<W, kT, kO, false>, g, dim3(128), 0, s, x, ldx, w, T, N, K, y);
+}
+
 template <class W>
 void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y, float* ws, size_t ws_bytes,
                    cudaStream_t s, bool gemv) {
   if (T == 0) return;
   if ((T <= kGemvRows || gemv) && K % 1024 == 0 && ldx % 4 == 0) {
+    static const int gemv_2d = [] {
+      const char* e = getenv("QWEN4_GEMV_2D");
+      return e && *e ? atoi(e) : 1;
+    }();
+    if (gemv && T > kGemvMax && gemv_2d > 0) {
+      if (T >= 32 && gemv_2d != 4)
+        launch_gemv_2d<W, 8, 8>(x, ldx, w, T, N, K, y, s);
+      else
+        launch_gemv_2d<W, 8, kGemvOuts>(x, ldx, w, T, N, K, y, s);
+      Q27_CUDA(cudaGetLastError());
+      return;
+    }
     // (up to kGemvRows tokens as gemv calls of at most kGemvMax rows: every row the same arithmetic as one token's,
     // so a speculative verify block gives a decode step's results; gemv: any T, in calls of up to 32 rows)
     for (int t0 = 0; t0 < T;) {
@@ -663,6 +752,23 @@ __device__ __forceinline__ float split_sum(const float* part, int splits, int ld
       if (sp + j < splits) v += t[j];
   }
   return v;
+}
+
+__global__ void __launch_bounds__(64) reduce_act_quant_kernel(const float* part, int splits, int ld, int T, float* lo,
+                                                              int8_t* q, float2* ds) {
+  pdl_trigger();
+  pdl_wait();
+  const int nb = ld / 32;
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x % 32;
+  if (warp >= T * nb) return;
+  const int t = warp / nb, b = warp % nb;
+  const int j = b * 32 + lane;
+  const int idx = t * ld + j;
+  const float v = split_sum(part, splits, T * ld, idx);
+  lo[idx] = v;
+  if (b < M::kHcRank / 32)
+    q8_1_warp(siluf(v / M::kHc), q + int64_t(t) * M::kHcRank + j, ds + int64_t(t) * (M::kHcRank / 32) + b);
 }
 __global__ void __launch_bounds__(kHcUpThreads) hc_up_fused_kernel(const float* part, int splits, int ld, float* lo,
                                                                      const uint8_t* wt, const float* h, float* h_dst,
@@ -2469,6 +2575,14 @@ void hc_up_fused(const float* part, int splits, int ld, float* lo, const uint8_t
                  const float* rinv, const float* w, float* mixed, int8_t* q, float2* ds, cudaStream_t s) {
   launch_pdl(hc_up_fused_kernel, dim3(kD / 32), dim3(kHcUpThreads), 0, s, part, splits, ld, lo, wt, h, h_dst, rinv, w,
              mixed, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void reduce_act_quant(const float* part, int splits, int ld, int T, float* lo, int8_t* q, float2* ds, cudaStream_t s) {
+  if (T == 0) return;
+  Q27_CHECK(ld % 32 == 0, "reduce_act_quant: ld must be a multiple of 32");
+  const int warps = T * (ld / 32);
+  launch_pdl(reduce_act_quant_kernel, dim3((warps + 1) / 2), dim3(64), 0, s, part, splits, ld, T, lo, q, ds);
   Q27_CUDA(cudaGetLastError());
 }
 

@@ -56,6 +56,7 @@ void rms_quant(const float* x, int64_t ld, int rows, const float* w, int wrows, 
 void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const float* h, const float* rinv,
                const float* w, int T, float* mixed, int8_t* q, float2* ds, cudaStream_t s);
 void act_quant(const float* lo, int ld, int T, int8_t* q, float2* ds, cudaStream_t s);
+void reduce_act_quant(const float* part, int splits, int ld, int T, float* lo, int8_t* q, float2* ds, cudaStream_t s);
 // One token: lo = the sum of hc down's K-split partials (part [splits][ld], gg_reduce's order), then act_quant, hc_up
 // (Q8_0, kHcRank inputs, tiled) and mix_quant in one kernel; the same outputs as gg_reduce + act_quant + skinny_gg +
 // mix_quant.

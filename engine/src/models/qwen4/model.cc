@@ -2097,6 +2097,27 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
     up_mix(up, norm, T);
     return;
   }
+  static const bool fuse_hc_red = [] {
+    const char* e = getenv("QWEN4_FUSE_HC_REDUCE");
+    return !e || !*e || atoi(e) != 0;
+  }();
+  if (fuse_hc_red && (T <= kMaxBatchRows || lanes_on_) && down.out % 32 == 0) {
+    for (int i = 0; i < T; i += kMaxBatchRows) {
+      const int t = std::min(kMaxBatchRows, T - i);
+      const size_t off = size_t(i) * down.in;
+      const int sp = skinny_gg_parts(down.type, t, down.out, down.in, xq_ + off, xds_ + off / 32, down.w, nullptr, 0.f,
+                                     lo_ + size_t(i) * down.out, skinny_ws_, skinny_ws_bytes_, s_, false);
+      if (sp > 1)
+        qw4::reduce_act_quant(static_cast<const float*>(skinny_ws_), sp, down.out, t, lo_ + size_t(i) * down.out,
+                              xq_ + size_t(i) * M::kHcRank, xds_ + size_t(i) * (M::kHcRank / 32), s_);
+      else
+        qw4::act_quant(lo_ + size_t(i) * down.out, down.out, t, xq_ + size_t(i) * M::kHcRank,
+                       xds_ + size_t(i) * (M::kHcRank / 32), s_);
+    }
+    mm(up, T, gate8_);
+    qw4::mix_quant(h_, rinv_, norm, gate8_, T, x_, xq_, xds_, s_);
+    return;
+  }
   mm(down, T, lo_);
   up_mix(up, norm, T);  // (xq_: x_, the sub-layer's input)
 }

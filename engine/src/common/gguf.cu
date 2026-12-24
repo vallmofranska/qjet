@@ -525,7 +525,16 @@ __global__ void gg_reduce_kernel(GgParams p) {
   const int64_t n = int64_t(p.M) * p.N;
   if (i >= n) return;
   float v = 0.f;
-  for (int s = 0; s < p.splits; s++) v += __ldcg(p.part + s * n + i);
+  constexpr int kB = 8;
+  int s = 0;
+  for (; s + kB <= p.splits; s += kB) {
+    float t[kB];
+#pragma unroll
+    for (int j = 0; j < kB; j++) t[j] = __ldcg(p.part + (s + j) * n + i);
+#pragma unroll
+    for (int j = 0; j < kB; j++) v += t[j];
+  }
+  for (; s < p.splits; s++) v += __ldcg(p.part + s * n + i);
   if (p.c) v = fmaf(p.beta, p.c[i], v);
   p.d[i] = v;
 }
