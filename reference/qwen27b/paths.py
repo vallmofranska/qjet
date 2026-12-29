@@ -140,6 +140,14 @@ def qwen4_spec_drafts(gguf=None, spec=None) -> str | None:
     name = spec.split(":")[0]
     if name == "none":
         return None
+    if name == "mtp" and (external := os.environ.get("QWEN4_MTP_FILE")):
+        # A Basalt target can borrow the MTP block of a matching Qwen4 GGUF.
+        path = pathlib.Path(external).expanduser().resolve()
+        if not path.is_file() or path.suffix.lower() != ".gguf" or "," in str(path):
+            raise ValueError(f"QWEN4_MTP_FILE must name one local GGUF file without commas: {path}")
+        if "blk.40.nextn.eh_proj.weight" not in ggufmeta.header(path)[1]:
+            raise ValueError(f"QWEN4_MTP_FILE has no Qwen4 MTP block: {path}")
+        return str(path)
     if name in ("dflash", "mtp"):
         draft = qwen4_drafts(gguf, name)
         if name == "mtp" and not draft:
@@ -212,7 +220,8 @@ def gguf_model_dir(gguf) -> pathlib.Path:
     tokens and the sampling defaults), config.json (model_type and the GGUF) and the image processors' configs. Made
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
     gguf = pathlib.Path(gguf).resolve()
-    return _made_dir("gguf", gguf, gguf.name.removesuffix(".gguf"), _write_gguf_dir)
+    title = gguf.name.removesuffix(".basalt") if gguf.suffix.lower() == ".basalt" else gguf.name.removesuffix(".gguf")
+    return _made_dir("gguf", gguf, title, _write_gguf_dir)
 
 
 def _made_dir(kind, src, title, write):
@@ -512,7 +521,8 @@ def gguf_problem(path) -> str | None:
         kv, tensors = ggufmeta.header(path)
     except (OSError, ValueError, KeyError) as e:
         return f"{path}: {e}"
-    why = ggufmeta.check(kv, tensors)
+    basalt = pathlib.Path(path).suffix.lower() == ".basalt"
+    why = None if basalt else ggufmeta.check(kv, tensors)
     if why:
         return why
     st = pathlib.Path(path).stat()
@@ -521,7 +531,7 @@ def gguf_problem(path) -> str | None:
         _vocab_checked[key] = ggufmeta.vocabulary_problem(kv)
     if _vocab_checked[key]:
         return _vocab_checked[key]
-    if ggufmeta.model_type(kv) == "qwen4_moe":
+    if ggufmeta.model_type(kv) == "qwen4_moe" and (not basalt or os.environ.get("QWEN4_PLE_TABLE")):
         try:
             table = qwen4_table(path)
         except (FileNotFoundError, ValueError) as e:

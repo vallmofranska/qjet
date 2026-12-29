@@ -922,8 +922,8 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 
 def is_gguf(weights):
-    """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf file)."""
-    return ":" in str(weights or "") or str(weights or "").lower().endswith(".gguf")
+    """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf/.basalt file)."""
+    return ":" in str(weights or "") or str(weights or "").lower().endswith((".gguf", ".basalt"))
 
 
 def base_profile(weights):
