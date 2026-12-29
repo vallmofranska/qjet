@@ -39,3 +39,24 @@ class Qwen4(Model):
         from qwen27b import paths
 
         return paths.qwen4_drafts(paths.gguf_path(weights) or paths.engine_source(weights)) is not None
+
+    def template(self, path, gguf):
+        import pathlib
+
+        if gguf and pathlib.Path(gguf).suffix.lower() == ".basalt" and (source := os.environ.get("QWEN4_BASALT_TEMPLATE_GGUF")):
+            from qwen27b import ggufmeta
+
+            src = pathlib.Path(source).expanduser().resolve()
+            if not src.is_file() or src.suffix.lower() != ".gguf":
+                raise ValueError(f"QWEN4_BASALT_TEMPLATE_GGUF must name a local GGUF: {src}")
+            kv, _ = ggufmeta.header(src)
+            if ggufmeta.model_type(kv) != "qwen4_moe" or ggufmeta.vocabulary_problem(kv):
+                raise ValueError(f"Expected a Qwen4 GGUF with a chat template: {src}")
+            pack, _ = ggufmeta.header(gguf)
+            tokens = kv["tokenizer.ggml.tokens"]
+            vocab = pack["tokenizer.ggml.tokens"]
+            if any(i >= len(vocab) or t != vocab[i] for i, t in enumerate(tokens)
+                   if kv["tokenizer.ggml.token_type"][i] != 5):
+                raise ValueError(f"Template vocabulary differs from Basalt: {src}")
+            return src
+        return gguf or path

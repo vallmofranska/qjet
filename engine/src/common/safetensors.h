@@ -30,7 +30,8 @@ struct TensorInfo {
 class SafeTensors {
  public:
   // skip_missing: shards that are not there are left out (their tensors are then not in the checkpoint).
-  explicit SafeTensors(const std::string& dir, bool skip_missing = false);
+  // section: non-empty opens a GGUF stored inside that section of a single-file Basalt pack.
+  explicit SafeTensors(const std::string& dir, bool skip_missing = false, const std::string& section = {});
   ~SafeTensors();
   SafeTensors(const SafeTensors&) = delete;
   SafeTensors& operator=(const SafeTensors&) = delete;
@@ -60,7 +61,9 @@ class SafeTensors {
   Json config_;
   bool gguf_ = false;
   Json meta_;  // GGUF: key -> number / string / bool (arrays are skipped)
-  void open_gguf(const std::string& path);
+  void open_gguf(const std::string& path, const std::string& section = {});
+  void open_basalt(const std::string& path);
+  void basalt_tensors();
   std::vector<int> fds_;
   std::map<std::string, TensorInfo> tensors_;
   std::map<std::string, Fill> views_;
