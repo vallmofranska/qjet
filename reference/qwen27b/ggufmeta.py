@@ -45,9 +45,9 @@ GGML_NAMES = {1: "F16", 6: "Q5_0", 9: "Q8_1", 30: "BF16", 34: "TQ1_0", 35: "TQ2_
 
 
 def parse(weights):
-    """("repo", repo, revision or None, quant) for ORG/NAME[@REVISION]:QUANT, ("file", path) for a .gguf path, else
-    None (ORG/NAME alone is a repository of either kind: paths.engine_target looks at what was downloaded)."""
-    if weights.lower().endswith(".gguf"):
+    """("repo", repo, revision or None, quant) for ORG/NAME[@REVISION]:QUANT, ("file", path) for a .gguf/.basalt path,
+    else None (ORG/NAME alone is a repository of either kind: paths.engine_target looks at what was downloaded)."""
+    if weights.lower().endswith((".gguf", ".basalt")):
         return ("file", pathlib.Path(weights))
     m = GGUF_REPO.fullmatch(weights)
     return ("repo", m[1], m[2], m[3]) if m else None
@@ -246,6 +246,56 @@ def read_header(read):
 _cache = {}
 
 
+def _basalt_header(f, size):
+    """Read tokenizer and model metadata from a Qwen4 single-file pack."""
+    raw = f.read(64)
+    if len(raw) != 64:
+        raise ValueError("truncated Basalt header")
+    magic, version, count, length = struct.unpack("<8sIIQ40x", raw)
+    if (magic, version, length) != (b"BASALTMF", 2, size) or count > 511:
+        raise ValueError("expected complete single-file Basalt v2 model")
+    sections = {}
+    for _ in range(count):
+        entry = f.read(128)
+        if len(entry) != 128:
+            raise ValueError("truncated Basalt directory")
+        name, start, n = struct.unpack("<64sQQ48x", entry)
+        name = name.rstrip(b"\0").decode()
+        if start < 65536 or start + n > size or name in sections:
+            raise ValueError(f"invalid Basalt section {name}")
+        sections[name] = start, n
+    needed = {"dense", "dense.index", "dense_i8", "head_i8", "hc_fp8", "experts", "experts.layout", "gguf", "meta"}
+    if needed - sections.keys():
+        raise ValueError("expected Qwen4 one-copy Basalt NVFP4 pack")
+    start, n = sections["meta"]
+    if n > 32 << 20:
+        raise ValueError("oversized Basalt metadata")
+    f.seek(start)
+    model = json.loads(f.read(n))
+    kv = model["gguf_kv"]
+    if (kv.get("general.architecture") != "qwen4exp" or kv.get("tokenizer.chat_protocol") != "qwen4"
+            or model["tensors"]["per_layer_token_embd.weight"]["type_id"] != 20
+            or sections["experts"][1] != 40 * 256 * 1769488):
+        raise ValueError("expected Qwen4-35B NVFP4 experts and IQ4_NL n-gram table")
+    kv["general.name"] = model["name"]
+    # This pack identifies a protocol instead of embedding a Jinja template.
+    kv["tokenizer.chat_template"] = """{%- set effort = reasoning_effort or 'high' -%}
+{%- if enable_thinking is defined and not enable_thinking or effort == 'none' -%}
+{%- set effort = 'off' -%}{%- endif -%}
+{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}
+{%- if tools -%}{{ raise_exception('Basalt text template does not support tools') }}{%- endif -%}
+{%- for m in messages -%}
+{{- '<|im_start|>' + m.role + '\\n' -}}
+{%- if m.role == 'assistant' -%}{{- '<think></think>' -}}{%- endif -%}
+{%- if m.content is string -%}{{- m.content -}}
+{%- elif m.content -%}{%- for part in m.content -%}{{- part.text -}}{%- endfor -%}{%- endif -%}
+{{- '<|im_end|>\\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}
+{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"""
+    return kv, {}
+
+
 def header(path):
     """read_header of a local file (cached by path, size and modification time)."""
     path = pathlib.Path(path)
@@ -253,7 +303,8 @@ def header(path):
     key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in _cache:
         with path.open("rb") as f:
-            _cache[key] = read_header(io.BufferedReader(f, 1 << 20).read)
+            _cache[key] = (_basalt_header(f, st.st_size) if path.suffix.lower() == ".basalt"
+                           else read_header(io.BufferedReader(f, 1 << 20).read))
     return _cache[key]
 
 
