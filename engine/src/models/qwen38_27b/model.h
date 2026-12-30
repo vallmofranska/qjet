@@ -391,8 +391,10 @@ class Model {
   std::vector<int32_t> plan_;        // checkpoint positions of the running prefill (ascending)
   int32_t* pos_dev_ = nullptr;       // == pos_ between calls; read by the attention kernels
   float* conv_ = nullptr;            // [48][10240][3]
-  float* ssm_ = nullptr;             // [48][48][128][128]: the current buffer (ssm_buf_[sbuf_host_])
-  float* ssm_buf_[2] = {nullptr, nullptr};  // speculative verify moves the committed state between them
+  int ssm_dtype_ = 0;                // 0: fp32, 1: fp16, 2: bf16 (Q27_SSM_DTYPE)
+  size_t ssm_layer_bytes_ = 0;       // bytes per GDN layer recurrent state
+  char* ssm_ = nullptr;              // [48][48][128][128] of fp32/fp16/bf16: the current buffer (ssm_buf_[sbuf_host_])
+  char* ssm_buf_[2] = {nullptr, nullptr};  // speculative verify moves the committed state between them
   int sbuf_host_ = 0;                // which buffer holds the committed state (mirrors the device's)
   int32_t* sbuf_ = nullptr;          // device copy (flipped by every speculative step)
   size_t conv_bytes_ = 0, ssm_bytes_ = 0;
@@ -457,7 +459,8 @@ class Model {
   ConfCalib cut_cal_{};
   float *b_conf_ = nullptr, *b_conf_dev_ = nullptr;  // [lanes][16] expected tokens at 1..16 rows, mapped pinned
   int batch_rows_ = 0;               // rows of a batched step, at most (batch_row_budget)
-  float *bconv_[kMaxLanes] = {}, *bssm_[kMaxLanes] = {};  // their GDN states (replayed in place)
+  float *bconv_[kMaxLanes] = {};
+  char *bssm_[kMaxLanes] = {};       // their GDN states (replayed in place)
   bf16 *bring_k_[kMaxLanes] = {}, *bring_v_[kMaxLanes] = {};  // their draft context rings
   int32_t *b_pos_ = nullptr, *b_delta_ = nullptr, *b_par_ = nullptr, *b_nc_ = nullptr, *b_budget_ = nullptr;
   // The step's verify / block ids (packed rows: blr_), the lanes' anchors, commit paths ([lanes][kLaneSlot]), the first
@@ -575,10 +578,10 @@ class Model {
   // least recently used one is destroyed beyond kGraphCache. graph_exec_ / spec_graph_ point into them.
   static constexpr int kGraphCache = 4;
   // (speculative steps: also per lookup extension state, SpecSampling::ext / ext_prev: up to 4 per sampling)
-  static constexpr int kSpecGraphCache = 8;
+  static constexpr int kSpecGraphCache = 32;
   // Batched steps: an entry per lanes, sampling and total rows (the launches depend on the total; the lanes' split of
   // it only changes arguments and grids, so a step of other rows updates the entry's graph in place).
-  static constexpr int kBatchGraphCache = 48;  // (cut steps: an entry per shape of the draft and of the verify)
+  static constexpr int kBatchGraphCache = 256;  // (cut steps: an entry per shape of the draft and of the verify)
   struct CachedGraph {
     GraphKey key;
     SpecSampling smp;

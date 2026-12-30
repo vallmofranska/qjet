@@ -264,9 +264,11 @@ class GlimmerModel {
   void draft_block_ops(bool tree);     // its stream part (capturable)
   struct StepGraph {
     int seen = 0;
+    uint64_t used = 0;
     cudaGraphExec_t exec = nullptr;
   };
-  std::map<std::string, StepGraph> graphs_;  // a single sequence's spec steps by shape (GLIMMER_SPEC_GRAPH)
+  std::map<std::string, StepGraph> graphs_;  // a single sequence's / batched spec steps by shape (GLIMMER_SPEC_GRAPH)
+  uint64_t graph_calls_ = 0;
   bool graphs_on_ = true;
   void step_graph(const std::string& key, const std::function<void()>& ops);
   void run_graph(const std::string& key, const std::function<void()>& ops) {  // (GLIMMER_SPEC_GRAPH)
@@ -413,6 +415,8 @@ class GlimmerModel {
     uint64_t seed[kMaxLanes];                  // steps with shared rows: the lanes' seeds and sampling settings
     LaneSampling smp[kMaxLanes];
     LaneRows split;                            // (the split of the rows, written on the device: lanes_share)
+    const bf16* ring_k[kMaxLanes];             // drafter K/V ring bases per lane (for lane-ID-invariant CUDA graphs)
+    const bf16* ring_v[kMaxLanes];
     int32_t* tables() { return reinterpret_cast<int32_t*>(this + 1); }
   };
   size_t lio_bytes_ = 0;

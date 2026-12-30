@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace q27 {
@@ -569,6 +570,9 @@ void gdn_prep(const float* qkv, int ld, float* conv_state, const bf16* conv_w, c
               const bf16* A_log, const bf16* dt_bias, int T, float* q, float* k, float* v, float* g, float* beta,
               cudaStream_t s);
 // Gated delta rule, token by token. state [48][128 (dk)][128 (dv)] fp32, updated in place; o [T][48][128].
+template <class M, class St>
+void gdn_recurrent_t(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                     St* state, float* o, cudaStream_t s);
 template <class M>
 void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                    float* state, float* o, cudaStream_t s);
@@ -579,6 +583,9 @@ void gdn_recurrent(const float* q, const float* k, const float* v, const float* 
 constexpr int kGdnChunk = 64;
 template <class M>
 size_t gdn_chunk_ws_bytes(int T);
+template <class M, class St>
+void gdn_chunked_t(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
+                   St* state, float* o, void* ws, cudaStream_t s, St* snap = nullptr, int snap_row = 0);
 template <class M>
 void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
                  float* state, float* o, void* ws, cudaStream_t s, float* snap = nullptr, int snap_row = 0);
@@ -588,6 +595,10 @@ void gdn_chunked(const float* q, const float* k, float* v, const float* g, const
 template <class M>
 void gdn_decode_prep(const float* qkv, float* conv_state, const bf16* conv_w, const float* h, const bf16* wa,
                      const bf16* wb, float* q, float* k, float* v, float* a, float* b, cudaStream_t s);
+template <class M, class St>
+void gdn_decode_t(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
+                  const bf16* dt_bias, St* state, const float* z, const bf16* norm_w, float eps, float* out,
+                  uint8_t* q8, float in_scale, cudaStream_t s);
 template <class M>
 void gdn_decode(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
                 const bf16* dt_bias, float* state, const float* z, const bf16* norm_w, float eps, float* out,
@@ -611,7 +622,7 @@ struct GdnSpec {
   const int32_t* ncommit;  // tokens committed by the previous verify (replayed now)
   const int32_t* cpath;    // their rows in the previous verify, in path order
   float* conv_state;       // [10240][3] of the layer (committed by gdn_verify, after its PDL wait)
-  float* st[2];            // the layer's recurrent state in the two buffers: the verify reads st[*sbuf]
+  void* st[2];             // the layer's recurrent state in the two buffers: the verify reads st[*sbuf]
   const int32_t* sbuf;     // and writes the replayed state to the other (path CTAs may still be reading)
   const SpecTree* tree;    // the current draft tree (rows: nodes)
   int paths;               // tree paths launched (the tree's npaths is at most this)
@@ -623,13 +634,17 @@ struct GdnSpec {
   // nothing else reads it meanwhile); sbuf / st are not used.
   int lanes = 0;
   float* lconv[kMaxLanes] = {};
-  float* lst[kMaxLanes] = {};
+  void* lst[kMaxLanes] = {};
   LaneRows lr;
   const int32_t* prow0 = nullptr;
 };
 template <class M>
 void gdn_verify_prep(const float* qkv, int ld, int T, float* conv_state, const bf16* conv_w, const float* h,
                      const bf16* wa, const bf16* wb, float* q, const GdnSpec& sp, cudaStream_t s);
+template <class M, class St>
+void gdn_verify_t(const float* q, int T, const bf16* A_log, const bf16* dt_bias, St* state, const float* z, int ldz,
+                  const bf16* norm_w, float eps, float* out, uint8_t* q8, float in_scale, const GdnSpec& sp,
+                  cudaStream_t s);
 template <class M>
 void gdn_verify(const float* q, int T, const bf16* A_log, const bf16* dt_bias, float* state, const float* z, int ldz,
                 const bf16* norm_w, float eps, float* out, uint8_t* q8, float in_scale, const GdnSpec& sp,

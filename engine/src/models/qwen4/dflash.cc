@@ -187,8 +187,8 @@ void Qwen4Model::df_alloc() {
   df_taps_ = dalloc_t<float>(size_t(df_rows_) * DF::kCtxIn);
   df_ctx_ = dalloc_t<float>(size_t(df_rows_) * kD);
   df_kv_ = dalloc_t<float>(size_t(df_rows_) * DF::kLayers * DF::kKv);
-  df_xq_ = dalloc_t<int8_t>(size_t(df_rows_) * DF::kCtxIn);
-  df_xds_ = dalloc_t<float2>(size_t(df_rows_) * DF::kCtxIn / 32);
+  df_xq_ = dalloc_t<int8_t>(std::max(size_t(df_rows_) * DF::kCtxIn, size_t(DF::kBlock) * nlanes_ * DF::kInter));
+  df_xds_ = dalloc_t<float2>(std::max(size_t(df_rows_) * DF::kCtxIn, size_t(DF::kBlock) * nlanes_ * DF::kInter) / 32);
   // (the block buffers: one block per lane of a batched step, nlanes_)
   const int B = DF::kBlock * nlanes_, ND = DF::kDraft * nlanes_;
   df_ids_ = dalloc_t<int32_t>(B);
@@ -354,8 +354,8 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
     qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, R, df_hc_, false, s_, B);
     df_mm(L.gate_up, df_hc_, kD, R, df_gu_);
-    qw4::df_silu_mul(df_gu_, R, df_act_, s_);
-    df_mm(L.down, df_act_, DF::kInter, R, df_y_);
+    silu_mul_quant_q8_1(df_gu_, df_gu_ + DF::kInter, 2 * DF::kInter, R, DF::kInter, df_xq_, df_xds_, s_);
+    mm(L.down, df_xq_, df_xds_, R, df_y_, s_);
     qw4::df_conv(df_y_, df_coef_, 1, L.mlp_base, R, df_x_, true, s_, B);
   }
   qw4::df_rms_drafts(df_x_, B, n, ND, df_norm_, DF::kEps, df_hn_, s_);
