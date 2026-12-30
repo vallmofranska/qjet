@@ -279,21 +279,9 @@ def _basalt_header(f, size):
             or sections["experts"][1] != 40 * 256 * 1769488):
         raise ValueError("expected Qwen4-35B NVFP4 experts and IQ4_NL n-gram table")
     kv["general.name"] = model["name"]
-    # This pack identifies a protocol instead of embedding a Jinja template.
-    kv["tokenizer.chat_template"] = """{%- set effort = reasoning_effort or 'high' -%}
-{%- if enable_thinking is defined and not enable_thinking or effort == 'none' -%}
-{%- set effort = 'off' -%}{%- endif -%}
-{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}
-{%- if tools -%}{{ raise_exception('Basalt text template does not support tools') }}{%- endif -%}
-{%- for m in messages -%}
-{{- '<|im_start|>' + m.role + '\\n' -}}
-{%- if m.role == 'assistant' -%}{{- '<think></think>' -}}{%- endif -%}
-{%- if m.content is string -%}{{- m.content -}}
-{%- elif m.content -%}{%- for part in m.content -%}{{- part.text -}}{%- endfor -%}{%- endif -%}
-{{- '<|im_end|>\\n' -}}
-{%- endfor -%}
-{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}
-{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"""
+    # Basalt specifies the Qwen4 protocol but embeds no template.
+    template = pathlib.Path(__file__).with_name("templates") / "qwen4.jinja"
+    kv["tokenizer.chat_template"] = template.read_text(encoding="utf-8")
     return kv, {}
 
 
