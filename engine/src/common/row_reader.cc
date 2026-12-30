@@ -614,15 +614,19 @@ void RowReader::iocp_part(intptr_t fd, void* port, int j0, int j1) {
 void RowReader::split_worker(int t) {
   uint64_t seen = 0;
   for (;;) {
+    int parts = 0;
     {
       std::unique_lock<std::mutex> g(split_mu_);
       split_cv_.wait(g, [&] { return split_quit_ || split_gen_ != seen; });
       if (split_quit_) return;
       seen = split_gen_;
+      parts = split_parts_;
     }
-    const int nj = int(jobs_.size()), parts = int(split_.size());
-    iocp_part(split_[size_t(t)].fd, split_[size_t(t)].port, nj * t / parts, nj * (t + 1) / parts);
-    split_left_.fetch_sub(1, std::memory_order_acq_rel);
+    if (t < parts) {
+      const int nj = int(jobs_.size());
+      iocp_part(split_[size_t(t)].fd, split_[size_t(t)].port, nj * t / parts, nj * (t + 1) / parts);
+      split_left_.fetch_sub(1, std::memory_order_acq_rel);
+    }
   }
 }
 
@@ -634,14 +638,19 @@ bool RowReader::read_async(std::string& err) {
   std::vector<int64_t>& got = async_got_;
   got.assign(size_t(nj), -1);
   if (split_.size() > 1 && nj >= kSplitMin) {
+    // Small lookups (e.g. 1-4 lanes = 64..255 reads) suffer Windows thread-wakeup latency with 4 workers; cap to 2
+    // active parts below 256 reads unless QJET_ROW_READ_SPLIT was set explicitly.
+    static const bool explicit_split = qjet_env("QJET_ROW_READ_SPLIT") != nullptr;
+    const int parts = explicit_split || nj >= 256 ? int(split_.size()) : std::min(int(split_.size()), 2);
     async_ov_.resize(size_t(nj) * sizeof(OVERLAPPED));
-    split_left_ = int(split_.size()) - 1;
+    split_left_ = parts - 1;
     {
       std::lock_guard<std::mutex> g(split_mu_);
+      split_parts_ = parts;
       split_gen_++;
     }
     split_cv_.notify_all();
-    iocp_part(split_[0].fd, split_[0].port, 0, nj / int(split_.size()));
+    iocp_part(split_[0].fd, split_[0].port, 0, nj / parts);
     while (split_left_.load(std::memory_order_acquire) > 0) YieldProcessor();
   } else
 #ifdef QJET_HAVE_IORING

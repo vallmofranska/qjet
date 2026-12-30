@@ -96,9 +96,16 @@ Model::Model(const Options& opt) : opt_(opt) {
   // Pages per KV block: a block's slice spans 2 MiB at least (Q27_KV_BLOCK: another size, for A/B).
   kv_block_ = int(ceil_div(size_t(2) << 20, kv_page_bytes_));
   if (const char* e = getenv("Q27_KV_BLOCK"); e && atoi(e) > 0) kv_block_ = atoi(e);
+  if (const char* e = getenv("Q27_SSM_DTYPE"); e && *e) {
+    const std::string v = e;
+    Q27_CHECK(v == "fp32" || v == "fp16" || v == "bf16", "Q27_SSM_DTYPE: fp32, fp16 or bf16");
+    ssm_dtype_ = v == "fp16" ? 1 : v == "bf16" ? 2 : 0;
+    if (ssm_dtype_ != 0) log("q27: GDN SSM state dtype %s", v.c_str());
+  }
   cache_on_ = opt.state_cache_gib > 0;
   conv_bytes_ = size_t(kGdnLayers) * kConvDim * (kConvK - 1) * sizeof(float);
-  ssm_bytes_ = size_t(kGdnLayers) * kVHeads * kKDim * kVDim * sizeof(float);
+  ssm_layer_bytes_ = size_t(kVHeads) * kKDim * kVDim * (ssm_dtype_ == 0 ? 4 : 2);
+  ssm_bytes_ = size_t(kGdnLayers) * ssm_layer_bytes_;
   const bool spec = !opt.draft_dir.empty();
   size_t o_conv = state_.add("conv", conv_bytes_), o_ssm = state_.add("ssm", ssm_bytes_);
   size_t o_ssm2 = spec ? state_.add("ssm (second buffer)", ssm_bytes_) : 0;
@@ -316,8 +323,8 @@ Model::Model(const Options& opt) : opt_(opt) {
                         cudaMemcpyHostToDevice));
   }
   conv_ = state_.at<float>(o_conv);
-  ssm_ = ssm_buf_[0] = state_.at<float>(o_ssm);
-  ssm_buf_[1] = spec ? state_.at<float>(o_ssm2) : ssm_buf_[0];
+  ssm_ = ssm_buf_[0] = state_.at<char>(o_ssm);
+  ssm_buf_[1] = spec ? state_.at<char>(o_ssm2) : ssm_buf_[0];
   page_table_ = state_.at<int32_t>(o_pt);
   pos_dev_ = state_.at<int32_t>(o_pos);
   rope_delta_ = state_.at<int32_t>(o_delta);
@@ -1154,7 +1161,7 @@ GdnSpec Model::gdn_spec(int gi) const {
   sp.ncommit = ncommit_;
   sp.cpath = cpath_;
   sp.conv_state = conv_ + size_t(gi) * kConvDim * (kConvK - 1);
-  for (int b = 0; b < 2; b++) sp.st[b] = ssm_buf_[b] + size_t(gi) * kVHeads * kKDim * kVDim;
+  for (int b = 0; b < 2; b++) sp.st[b] = ssm_buf_[b] + size_t(gi) * ssm_layer_bytes_;
   sp.sbuf = sbuf_;
   sp.tree = tree_;
   sp.paths = verify_paths_;
@@ -1166,7 +1173,7 @@ void Model::gdn(int i, int T) {
   const auto& G = L.gdn;
   int gi = i - i / kAttnEvery;  // index among the GDN layers
   float* conv = conv_ + size_t(gi) * kConvDim * (kConvK - 1);
-  float* ssm = ssm_ + size_t(gi) * kVHeads * kKDim * kVDim;
+  char* ssm = ssm_ + size_t(gi) * ssm_layer_bytes_;
   mark("norm+quant");
   // h_: input of in_proj_a / b, or (norm_ab, P5-17, the prefill only: the verify and decode preps read h_) just
   // the rstd per token, in_proj_a / b normalizing x_ itself.
@@ -1192,9 +1199,17 @@ void Model::gdn(int i, int T) {
     if (!skip("gdn")) gdn_verify_prep<M27>(qkv, ld, Tv, conv, G.conv, h_, G.a, G.b, q_, sp, s_);
     if (G.lora_ab) mark("lora"), lora_apply_ab(G.lora_ab, h_, T, sp, lora_ws_, s_);
     mark("gdn recurrent+norm");
-    if (!skip("gdn"))
-      gdn_verify<M27>(q_, Tv, G.A_log, G.dt_bias, ssm, z, ldz, G.norm, kEps, n_,
-                      G.out.static8() ? aq_ : nullptr, G.out.in_scale(), sp, s_);
+    if (!skip("gdn")) {
+      if (ssm_dtype_ == 1)
+        gdn_verify_t<M27, __half>(q_, Tv, G.A_log, G.dt_bias, reinterpret_cast<__half*>(ssm), z, ldz, G.norm, kEps, n_,
+                                  G.out.static8() ? aq_ : nullptr, G.out.in_scale(), sp, s_);
+      else if (ssm_dtype_ == 2)
+        gdn_verify_t<M27, bf16>(q_, Tv, G.A_log, G.dt_bias, reinterpret_cast<bf16*>(ssm), z, ldz, G.norm, kEps, n_,
+                                G.out.static8() ? aq_ : nullptr, G.out.in_scale(), sp, s_);
+      else
+        gdn_verify<M27>(q_, Tv, G.A_log, G.dt_bias, reinterpret_cast<float*>(ssm), z, ldz, G.norm, kEps, n_,
+                        G.out.static8() ? aq_ : nullptr, G.out.in_scale(), sp, s_);
+    }
     quant_in(G.out, n_, T, kVHeads * kVDim);
     gemm_q("gdn out", G.out, T, x_, true);
     return;
@@ -1204,9 +1219,17 @@ void Model::gdn(int i, int T) {
     if (!skip("gdn")) gdn_decode_prep<M27>(qkv, conv, G.conv, h_, G.a, G.b, q_, k_, v_, a_, b_, s_);
     if (G.lora_ab) lora(G.lora_ab, {LoraAct::kFloat, h_}, 1, a_, 2 * kVHeads);  // (a_: a then b)
     mark("gdn recurrent+norm");
-    if (!skip("gdn"))
-      gdn_decode<M27>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, ssm, z, G.norm, kEps, n_,
-                      G.out.static8() ? aq_ : nullptr, G.out.in_scale(), s_);
+    if (!skip("gdn")) {
+      if (ssm_dtype_ == 1)
+        gdn_decode_t<M27, __half>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, reinterpret_cast<__half*>(ssm), z, G.norm,
+                                  kEps, n_, G.out.static8() ? aq_ : nullptr, G.out.in_scale(), s_);
+      else if (ssm_dtype_ == 2)
+        gdn_decode_t<M27, bf16>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, reinterpret_cast<bf16*>(ssm), z, G.norm, kEps,
+                                n_, G.out.static8() ? aq_ : nullptr, G.out.in_scale(), s_);
+      else
+        gdn_decode<M27>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, reinterpret_cast<float*>(ssm), z, G.norm, kEps, n_,
+                        G.out.static8() ? aq_ : nullptr, G.out.in_scale(), s_);
+    }
     quant_in(G.out, n_, T, kVHeads * kVDim);
     gemm_q("gdn out", G.out, T, x_, true);
     return;
@@ -1224,10 +1247,21 @@ void Model::gdn(int i, int T) {
   // Chunks of 64 positions on tensor cores (QJET_GDN_CHUNK=0: token by token); workspace behind z.
   static const bool chunked = !qjet_env("QJET_GDN_CHUNK") || atoi(qjet_env("QJET_GDN_CHUNK")) != 0;
   void* ws = big2_ + size_t(opt_.prefill_chunk) * kVHeads * kVDim;
-  if (chunked)
-    gdn_chunked<M27>(q_, k_, v_, g_, beta_, T, pos_, ssm, o_, ws, s_);
-  else
-    gdn_recurrent<M27>(q_, k_, v_, g_, beta_, T, ssm, o_, s_);
+  if (chunked) {
+    if (ssm_dtype_ == 1)
+      gdn_chunked_t<M27, __half>(q_, k_, v_, g_, beta_, T, pos_, reinterpret_cast<__half*>(ssm), o_, ws, s_);
+    else if (ssm_dtype_ == 2)
+      gdn_chunked_t<M27, bf16>(q_, k_, v_, g_, beta_, T, pos_, reinterpret_cast<bf16*>(ssm), o_, ws, s_);
+    else
+      gdn_chunked<M27>(q_, k_, v_, g_, beta_, T, pos_, reinterpret_cast<float*>(ssm), o_, ws, s_);
+  } else {
+    if (ssm_dtype_ == 1)
+      gdn_recurrent_t<M27, __half>(q_, k_, v_, g_, beta_, T, reinterpret_cast<__half*>(ssm), o_, s_);
+    else if (ssm_dtype_ == 2)
+      gdn_recurrent_t<M27, bf16>(q_, k_, v_, g_, beta_, T, reinterpret_cast<bf16*>(ssm), o_, s_);
+    else
+      gdn_recurrent<M27>(q_, k_, v_, g_, beta_, T, reinterpret_cast<float*>(ssm), o_, s_);
+  }
   mark("gdn gated norm");
   if (!G.out.static8()) {  // fp32 in place, then NVFP4 / FP8 per token
     gdn_gated_norm<M27>(o_, z, ldz, G.norm, T, kEps, o_, s_);
@@ -1811,8 +1845,16 @@ void Model::spec_flush() {
     GdnSpec sp = gdn_spec(gi);
     sp.paths = kTreePaths;
     gdn_verify_prep<M27>(big1_, kConvDim, 0, conv_ + size_t(gi) * kConvDim * (kConvK - 1), G.conv, h_, G.a, G.b, q_, sp, s_);
-    gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, ssm_ + size_t(gi) * kVHeads * kKDim * kVDim, big2_, kVHeads * kVDim,
-                    G.norm, kEps, n_, nullptr, 1.f, sp, s_);
+    char* ssm_i = ssm_ + size_t(gi) * ssm_layer_bytes_;
+    if (ssm_dtype_ == 1)
+      gdn_verify_t<M27, __half>(q_, 0, G.A_log, G.dt_bias, reinterpret_cast<__half*>(ssm_i), big2_, kVHeads * kVDim,
+                                G.norm, kEps, n_, nullptr, 1.f, sp, s_);
+    else if (ssm_dtype_ == 2)
+      gdn_verify_t<M27, bf16>(q_, 0, G.A_log, G.dt_bias, reinterpret_cast<bf16*>(ssm_i), big2_, kVHeads * kVDim, G.norm,
+                              kEps, n_, nullptr, 1.f, sp, s_);
+    else
+      gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, reinterpret_cast<float*>(ssm_i), big2_, kVHeads * kVDim, G.norm, kEps,
+                      n_, nullptr, 1.f, sp, s_);
   }
   // The replayed state went to the other buffer.
   set_sbuf(sbuf_host_ ^ 1);
@@ -2217,7 +2259,16 @@ void Model::debug_ssm(int gi, float* out) {
   spec_flush();
   Q27_CUDA(cudaStreamSynchronize(s_));
   const size_t n = size_t(kVHeads) * kKDim * kVDim;
-  Q27_CUDA(cudaMemcpy(out, ssm_ + size_t(gi) * n, n * 4, cudaMemcpyDeviceToHost));
+  if (ssm_dtype_ == 0) {
+    Q27_CUDA(cudaMemcpy(out, ssm_ + size_t(gi) * ssm_layer_bytes_, n * 4, cudaMemcpyDeviceToHost));
+  } else {
+    std::vector<uint16_t> tmp(n);
+    Q27_CUDA(cudaMemcpy(tmp.data(), ssm_ + size_t(gi) * ssm_layer_bytes_, n * 2, cudaMemcpyDeviceToHost));
+    if (ssm_dtype_ == 1)
+      for (size_t i = 0; i < n; i++) out[i] = __half2float(reinterpret_cast<const __half*>(tmp.data())[i]);
+    else
+      for (size_t i = 0; i < n; i++) out[i] = __bfloat162float(reinterpret_cast<const bf16*>(tmp.data())[i]);
+  }
 }
 
 // ---------------------------------------------------------------- several sequences (Phase 6)
@@ -2487,7 +2538,7 @@ GdnSpec Model::gdn_spec_lanes(int gi) const {
   sp.lr = vrows(), sp.prow0 = b_prow0_;
   for (int z = 0; z < sp.lanes; z++) {
     sp.lconv[z] = bconv_[z] + size_t(gi) * kConvDim * (kConvK - 1);
-    sp.lst[z] = bssm_[z] + size_t(gi) * kVHeads * kKDim * kVDim;
+    sp.lst[z] = bssm_[z] + size_t(gi) * ssm_layer_bytes_;
   }
   return sp;
 }
@@ -2538,7 +2589,7 @@ void Model::batch_enter(const int32_t* lanes, int n) {
       Q27_CUDA(cudaMemcpyAsync(b_budget_ + z, st.scalars + kScBudget, 4, cudaMemcpyHostToDevice, s_));
       Q27_CUDA(cudaMemcpyAsync(b_rng_ + 2 * z, st.scalars + kScRng, 16, cudaMemcpyHostToDevice, s_));
       Q27_CUDA(cudaMemcpyAsync(b_anchor_ + z, st.scalars + kScBlock, 4, cudaMemcpyHostToDevice, s_));
-      bssm_[z] = reinterpret_cast<float*>(st.dev);
+      bssm_[z] = st.dev;
       bconv_[z] = reinterpret_cast<float*>(st.dev + ssm_bytes_);
       bring_k_[z] = reinterpret_cast<bf16*>(st.dev + ssm_bytes_ + conv_bytes_);
       bring_v_[z] = reinterpret_cast<bf16*>(st.dev + ssm_bytes_ + conv_bytes_ + rb);
@@ -2572,8 +2623,15 @@ void Model::batch_exit() {
       if (is_attn(i)) continue;
       const auto& G = w_.layers[i].gdn;
       const GdnSpec sp = gdn_spec_lanes(i - i / kAttnEvery);
-      gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, sp.lst[0], big2_, kVHeads * kVDim, G.norm, kEps, n_, nullptr, 1.f, sp,
-                      s_);
+      if (ssm_dtype_ == 1)
+        gdn_verify_t<M27, __half>(q_, 0, G.A_log, G.dt_bias, static_cast<__half*>(sp.lst[0]), big2_, kVHeads * kVDim,
+                                  G.norm, kEps, n_, nullptr, 1.f, sp, s_);
+      else if (ssm_dtype_ == 2)
+        gdn_verify_t<M27, bf16>(q_, 0, G.A_log, G.dt_bias, static_cast<bf16*>(sp.lst[0]), big2_, kVHeads * kVDim,
+                                G.norm, kEps, n_, nullptr, 1.f, sp, s_);
+      else
+        gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, static_cast<float*>(sp.lst[0]), big2_, kVHeads * kVDim, G.norm,
+                        kEps, n_, nullptr, 1.f, sp, s_);
     }
     Q27_CUDA(cudaMemsetAsync(b_nc_, 0, kMaxLanes * 4, s_));
     batch_pending_ = false;
@@ -2723,7 +2781,12 @@ Model::BatchGraph& Model::batch_graph(int n, int tag) {
       g.used = ++graph_clock_;
       return g;
     }
-  if (bgraphs_.size() >= size_t(kBatchGraphCache)) {
+  static const size_t cap = [] {
+    const char* e = getenv("Q27_BATCH_GRAPH_CAP");
+    int v = (e && *e) ? atoi(e) : kBatchGraphCache;
+    return size_t(std::max(16, v));
+  }();
+  if (bgraphs_.size() >= cap) {
     auto lru = std::min_element(bgraphs_.begin(), bgraphs_.end(), [](auto& a, auto& b) { return a.used < b.used; });
     for (auto x : {lru->exec, lru->exec2})
       if (x) Q27_CUDA(cudaGraphExecDestroy(x));

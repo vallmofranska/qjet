@@ -45,10 +45,30 @@ NemoChonkModel::View NemoChonkModel::lane_view(const std::vector<LaneRow>& lanes
   return v;
 }
 
-// Runs ops on s_: as they are the first time a shape is seen, then from its captured graph.
+// Runs ops on s_: as they are the first time a shape is seen, then from its captured graph (LRU-capped).
 void NemoChonkModel::step_graph(int kind, const View& v, const std::function<void()>& ops) {
   if (!graphs_on_) return ops();
-  StepGraph& g = graphs_[{kind, v.T, v.lanes, v.sq.pairs, v.len}];
+  ++graph_calls_;
+  const std::array<int, 5> key = {kind, v.T, v.lanes, v.sq.pairs, v.len};
+  auto it = graphs_.find(key);
+  if (it == graphs_.end()) {
+    static const size_t cap = [] {
+      const char* e = getenv("NEMOCHONK_GRAPH_CAP");
+      int v = (e && *e) ? atoi(e) : 256;
+      return size_t(std::max(16, v));
+    }();
+    if (graphs_.size() >= cap) {
+      auto victim = std::min_element(graphs_.begin(), graphs_.end(),
+                                     [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+      if (victim->second.exec) Q27_CUDA(cudaGraphExecDestroy(victim->second.exec));
+      graphs_.erase(victim);
+    }
+    StepGraph& g = graphs_[key];
+    g.seen = 1, g.used = graph_calls_;
+    return ops();
+  }
+  StepGraph& g = it->second;
+  g.used = graph_calls_;
   if (g.seen++ == 0) return ops();
   if (!g.exec) {
     cudaGraph_t graph = nullptr;
@@ -145,6 +165,16 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
   Plan p;
   p.n = n;
   int D[kMaxLanes];
+  // CPU-offloaded MoE experts scale sharply with total verify rows per step (each extra draft row multiplies unique RAM
+  // experts activated across lanes). Cap per-lane draft depth when tier_ is active so 1..3 lanes keep full D=3 while
+  // 4..8 lanes stay within the CPU row budget instead of hitting the 3x MoE cliff (NEMOCHONK_CPU_ROW_BUDGET=0 disables).
+  static const int cpu_row_budget = [] {
+    const char* e = getenv("NEMOCHONK_CPU_ROW_BUDGET");
+    return (e && *e) ? std::max(0, atoi(e)) : 12;
+  }();
+  int lane_drafts = drafts_;
+  if (tier_ && n > 1 && cpu_row_budget > 0 && n * (1 + drafts_) > cpu_row_budget)
+    lane_drafts = std::min(drafts_, std::max(0, (cpu_row_budget - 1) / n - 1));
   for (int i = 0; i < n; i++) {
     Q27_CHECK(lanes[i] >= -1 && lanes[i] < park_slots() && (lanes[i] < 0 || areas_[size_t(lanes[i])].used), "spec_step_lanes: no such sequence");
     for (int j = 0; j < i; j++) Q27_CHECK(lanes[j] != lanes[i], "spec_step_lanes: a sequence twice");
@@ -153,7 +183,7 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
     if (q.pos >= max_tokens_) throw KvFull("nemochonk: the sequence would exceed max_tokens");
     const Sampling& s = q.smp;
     const bool one = !has_draft() || s.biased || s.logprobs >= 0 || s.presence != 0.f || s.frequency != 0.f || (s.masked && !masked_drafts);
-    D[i] = one ? 0 : std::max(0, std::min({drafts_, q.left - 1, max_tokens_ - q.pos - 1}));
+    D[i] = one ? 0 : std::max(0, std::min({lane_drafts, q.left - 1, max_tokens_ - q.pos - 1}));
     if (more && lookup_on_ && D[i] == drafts_) {
       const nc::Lookup::Guess g = lookup_.guess(q.ids, q.last, q.uid, std::min(D[i], M::kDrafts), std::min({nc::Lookup::kMost, q.left - 1, max_tokens_ - q.pos - 1}), guess_);
       if (drafter_ && !g.sure) continue;  // (it drafts further than a guess after its tokens would)

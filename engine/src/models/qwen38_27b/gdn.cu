@@ -4,4 +4,6 @@
 
 namespace q27 {
 Q27_INSTANTIATE_GDN(Qwen38_27B)
+Q27_INSTANTIATE_GDN_ST(Qwen38_27B, __half)
+Q27_INSTANTIATE_GDN_ST(Qwen38_27B, bf16)
 }  // namespace q27

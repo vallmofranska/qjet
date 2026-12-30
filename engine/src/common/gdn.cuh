@@ -1416,7 +1416,7 @@ __device__ __forceinline__ void decay_beta(float a, float b, float A, float dtb,
 // One token of the gated delta rule on the lane's column: S *= decay; kv = S^T k, sq = S^T q;
 // d = (v - kv) beta; o = sq + d (k . q); S += k d^T. k / q: this token's [128] in shared memory, v
 // the value of the lane's column. Returns o on the lanes j >= 4 of the group.
-template <class M>
+template <class M, class St = float>
 __device__ __forceinline__ float gdn_step(float (&S)[kRecRows<M>], const float* k, const float* q, float v, float decay,
                                           float beta) {
   const int j = threadIdx.x % 8;
@@ -1444,7 +1444,10 @@ __device__ __forceinline__ float gdn_step(float (&S)[kRecRows<M>], const float* 
   const float dp = __shfl_xor_sync(0xffffffffu, dl, 4);
   const float d = hi ? dp : dl;
 #pragma unroll
-  for (int i = 0; i < kRecRows<M>; i++) S[i] += kr[i] * d;
+  for (int i = 0; i < kRecRows<M>; i++) {
+    S[i] += kr[i] * d;
+    if constexpr (!std::is_same_v<St, float>) S[i] = ssm_round<St>(S[i]);
+  }
   return s + d * kq;
 }
 
@@ -1460,9 +1463,9 @@ struct RecIn {  // a token's inputs: k / q rows [2048] (16 key heads), v rows [6
 // of the previous step only), every CTA replays the previous verify's committed rows onto the
 // committed state in registers and writes it to the other state buffer (other CTAs may still be
 // reading `state`).
-template <class M, bool kVerify, bool kTree, bool kBatch = false>
+template <class M, bool kVerify, bool kTree, bool kBatch = false, class St = float>
 __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T, const bf16* A_log,
-                                                                 const bf16* dt_bias, float* state, const float* z,
+                                                                 const bf16* dt_bias, St* state, const float* z,
                                                                  int ldz, const bf16* norm_w, float eps, float* out,
                                                                  uint8_t* q8, float in_scale, GdnSpec sp) {
   pdl_trigger();
@@ -1494,14 +1497,14 @@ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T
   int sb = 0;
   if constexpr (kVerify) {
     if constexpr (kBatch)
-      state = lane_sel(sp.lst, ln);
+      state = static_cast<St*>(lane_sel(sp.lst, ln));
     else
-      sb = *sp.sbuf, state = sb ? sp.st[1] : sp.st[0];
+      sb = *sp.sbuf, state = static_cast<St*>(sb ? sp.st[1] : sp.st[0]);
   }
-  const float* st = state + int64_t(h) * M::kKDim * M::kVDim;
+  const St* st = state + int64_t(h) * M::kKDim * M::kVDim;
   float S[kRecRows<M>];
 #pragma unroll
-  for (int i = 0; i < kRecRows<M>; i++) S[i] = st[(j + 8 * i) * M::kVDim + col];
+  for (int i = 0; i < kRecRows<M>; i++) S[i] = ssm_load(st + (j + 8 * i) * M::kVDim + col);
   const float A = __bfloat162float(A_log[h]), dtb = __bfloat162float(dt_bias[h]);
   // Stages the inputs of n tokens (rows rows[0..n)) into shared memory (k, q of head kh, this CTA's v
   // columns, decay / beta).
@@ -1534,13 +1537,13 @@ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T
       const float* kp = (prev ? sp.k[1] : sp.k[0]) + pr0 * kQ<M>;
       stage({kp, nullptr, (prev ? sp.v[1] : sp.v[0]) + pr0 * M::kVHeads * M::kVDim, (prev ? sp.ab[1] : sp.ab[0]) + pr0 * 2 * M::kVHeads},
             nc, s_rows);
-      for (int t = 0; t < nc; t++) gdn_step<M>(S, sk[t], sk[t], sv[t][lcol], s_decay[t], s_beta[t]);
+      for (int t = 0; t < nc; t++) gdn_step<M, St>(S, sk[t], sk[t], sv[t][lcol], s_decay[t], s_beta[t]);
       __syncthreads();  // the staging buffers are refilled below
     }
     {  // the committed state moves to the other buffer (also when nothing was replayed)
-      float* so_ = (kBatch ? state : sb ? sp.st[0] : sp.st[1]) + int64_t(h) * M::kKDim * M::kVDim;
+      St* so_ = (kBatch ? state : static_cast<St*>(sb ? sp.st[0] : sp.st[1])) + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-      for (int i = 0; i < kRecRows<M>; i++) so_[(j + 8 * i) * M::kVDim + col] = S[i];
+      for (int i = 0; i < kRecRows<M>; i++) ssm_store(so_ + (j + 8 * i) * M::kVDim + col, S[i]);
     }
     in.k = (cur ? sp.k[1] : sp.k[0]) + r0 * kQ<M>, in.v = (cur ? sp.v[1] : sp.v[0]) + r0 * M::kVHeads * M::kVDim;
     in.ab = (cur ? sp.ab[1] : sp.ab[0]) + r0 * 2 * M::kVHeads;
@@ -1589,7 +1592,7 @@ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T
           }
         if (op & kOpPop) top--;
       }
-      const float o = gdn_step<M>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
+      const float o = gdn_step<M, St>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
       if (j == 4) so[t][lcol] = o;
       if (op & kOpPush) {
 #pragma unroll
@@ -1603,15 +1606,15 @@ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T
     }
   } else {
     for (int t = 0; t < n; t++) {
-      const float o = gdn_step<M>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
+      const float o = gdn_step<M, St>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
       if (j == 4) so[t][lcol] = o;
     }
   }
   GDN_PROBE(3);
   if constexpr (!kVerify) {
-    float* sw = state + int64_t(h) * M::kKDim * M::kVDim;
+    St* so_ = state + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-    for (int i = 0; i < kRecRows<M>; i++) sw[(j + 8 * i) * M::kVDim + col] = S[i];
+    for (int i = 0; i < kRecRows<M>; i++) ssm_store(so_ + (j + 8 * i) * M::kVDim + col, S[i]);
   }
   __syncthreads();
   // Gated RMSNorm: warp t sums o^2 of row t over this CTA's 32 columns, the cluster adds the 4 parts
@@ -1808,15 +1811,22 @@ void gdn_decode_prep(const float* qkv, float* conv_state, const bf16* conv_w, co
   Q27_CUDA(cudaGetLastError());
 }
 
+template <class M, class St>
+void gdn_decode_t(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
+                  const bf16* dt_bias, St* state, const float* z, const bf16* norm_w, float eps, float* out,
+                  uint8_t* q8, float in_scale, cudaStream_t s) {
+  (void)b;
+  launch_pdl_cluster(gdn_rec_kernel<M, false, false, false, St>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0,
+                     s, kRecSplit, RecIn{k, q, v, a}, 1, A_log, dt_bias, state, z, M::kVHeads * M::kVDim, norm_w, eps,
+                     out, q8, in_scale, GdnSpec{});
+  Q27_CUDA(cudaGetLastError());
+}
+
 template <class M>
 void gdn_decode(const float* q, const float* k, const float* v, const float* a, const float* b, const bf16* A_log,
                 const bf16* dt_bias, float* state, const float* z, const bf16* norm_w, float eps, float* out,
                 uint8_t* q8, float in_scale, cudaStream_t s) {
-  (void)b;
-  launch_pdl_cluster(gdn_rec_kernel<M, false, false>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0, s, kRecSplit,
-                     RecIn{k, q, v, a}, 1, A_log, dt_bias, state, z, M::kVHeads * M::kVDim, norm_w, eps, out, q8, in_scale,
-                     GdnSpec{});
-  Q27_CUDA(cudaGetLastError());
+  gdn_decode_t<M, float>(q, k, v, a, b, A_log, dt_bias, state, z, norm_w, eps, out, q8, in_scale, s);
 }
 
 template <class M>
@@ -1839,26 +1849,43 @@ void gdn_verify_prep(const float* qkv, int ld, int T, float* conv_state, const b
   Q27_CUDA(cudaGetLastError());
 }
 
+template <class M, class St>
+void gdn_verify_t(const float* q, int T, const bf16* A_log, const bf16* dt_bias, St* state, const float* z, int ldz,
+                  const bf16* norm_w, float eps, float* out, uint8_t* q8, float in_scale, const GdnSpec& sp,
+                  cudaStream_t s) {
+  Q27_CHECK(T <= kVerifyMaxT, "gdn_verify: T must be <= 32");
+  if (sp.lanes > 0) {
+    Q27_CHECK(sp.paths <= 1 && sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify: batched chains only");
+    launch_pdl_cluster(gdn_rec_kernel<M, true, false, true, St>, dim3(M::kVHeads * kRecSplit, sp.lanes),
+                       dim3(kRecWarps * 32), 0, s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias,
+                       state, z, ldz, norm_w, eps, out, q8, in_scale, sp);
+  } else if (sp.paths > 1)
+    launch_pdl_cluster(gdn_rec_kernel<M, true, true, false, St>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0,
+                       s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
+                       eps, out, q8, in_scale, sp);
+  else
+    launch_pdl_cluster(gdn_rec_kernel<M, true, false, false, St>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0,
+                       s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
+                       eps, out, q8, in_scale, sp);
+  Q27_CUDA(cudaGetLastError());
+}
+
 template <class M>
 void gdn_verify(const float* q, int T, const bf16* A_log, const bf16* dt_bias, float* state, const float* z, int ldz,
                 const bf16* norm_w, float eps, float* out, uint8_t* q8, float in_scale, const GdnSpec& sp,
                 cudaStream_t s) {
-  Q27_CHECK(T <= kVerifyMaxT, "gdn_verify: T must be <= 32");
-  if (sp.lanes > 0) {
-    Q27_CHECK(sp.paths <= 1 && sp.lanes <= kMaxLanes && sp.lr.n == sp.lanes && sp.prow0, "gdn_verify: batched chains only");
-    launch_pdl_cluster(gdn_rec_kernel<M, true, false, true>, dim3(M::kVHeads * kRecSplit, sp.lanes), dim3(kRecWarps * 32), 0,
-                       s, kRecSplit, RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w,
-                       eps, out, q8, in_scale, sp);
-  } else if (sp.paths > 1)
-    launch_pdl_cluster(gdn_rec_kernel<M, true, true>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0, s, kRecSplit,
-                       RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8,
-                       in_scale, sp);
-  else
-    launch_pdl_cluster(gdn_rec_kernel<M, true, false>, dim3(M::kVHeads * kRecSplit), dim3(kRecWarps * 32), 0, s, kRecSplit,
-                       RecIn{nullptr, q, nullptr, nullptr}, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8,
-                       in_scale, sp);
-  Q27_CUDA(cudaGetLastError());
+  gdn_verify_t<M, float>(q, T, A_log, dt_bias, state, z, ldz, norm_w, eps, out, q8, in_scale, sp, s);
 }
+
+#define Q27_INSTANTIATE_GDN_ST(M, St) \
+template void gdn_recurrent_t<M, St>(const float*, const float*, const float*, const float*, const float*, int, \
+    St*, float*, cudaStream_t); \
+template void gdn_chunked_t<M, St>(const float*, const float*, float*, const float*, const float*, int, int, St*, \
+    float*, void*, cudaStream_t, St*, int); \
+template void gdn_decode_t<M, St>(const float*, const float*, const float*, const float*, const float*, const bf16*, \
+    const bf16*, St*, const float*, const bf16*, float, float*, uint8_t*, float, cudaStream_t); \
+template void gdn_verify_t<M, St>(const float*, int, const bf16*, const bf16*, St*, const float*, int, const bf16*, \
+    float, float*, uint8_t*, float, const GdnSpec&, cudaStream_t);
 
 // Explicit instantiations for a model type M: Q27_INSTANTIATE_GDN(M) inside namespace q27, in the one translation unit
 // of the model's library that includes this file (models/<model>/gdn.cu): it holds definitions.
