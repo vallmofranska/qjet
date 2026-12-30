@@ -470,6 +470,34 @@ def test_gguf_path(tmp_path, monkeypatch):
     assert {k: v for k, v in paths.downloaded_repos().items()} == {"org/m-GGUF:Q8_0": snap / "m-Q8_0.gguf"}
 
 
+def test_basalt_tools_and_media(tmp_path):
+    import io
+    from tokenizer import Tokenizer
+
+    meta = json.dumps({"name": "test", "gguf_kv": {"general.architecture": "qwen4exp",
+                       "tokenizer.chat_protocol": "qwen4"},
+                       "tensors": {"per_layer_token_embd.weight": {"type_id": 20}}}).encode()
+    # Only the directory and metadata are read. Avoid allocating the expert payload.
+    sections = dict.fromkeys(("dense", "dense.index", "dense_i8", "head_i8", "hc_fp8", "experts.layout", "gguf"), 1)
+    sections = {"meta": len(meta), **sections, "experts": 40 * 256 * 1769488}
+    offset = 65536
+    directory = bytearray()
+    for name, length in sections.items():
+        directory.extend(struct.pack("<64sQQ48x", name.encode(), offset, length))
+        offset += length
+    header = struct.pack("<8sIIQ40x", b"BASALTMF", 2, len(sections), offset)
+    stream = io.BytesIO((header + directory).ljust(65536, b"\0") + meta)
+    kv, _ = ggufmeta._basalt_header(stream, offset)
+    (tmp_path / "tokenizer.json").write_text(json.dumps(ggufmeta.tokenizer_json(QWEN4_KV)), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": kv["tokenizer.chat_template"]}),
+                                                    encoding="utf-8")
+    user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect this"}]}
+    tool = {"type": "function", "function": {"name": "inspect_file", "parameters": {"type": "object"}}}
+    text = Tokenizer(tmp_path).render([user], tools=[tool], enable_thinking=False)
+    assert "inspect_file" in text and "<|image_pad|>" in text and "Inspect this" in text
+    assert text.endswith("<|im_start|>assistant\n<think></think>")
+
+
 def test_tokenizer_takes_the_gguf_template(tmp_path):
     from tokenizer import Tokenizer
 
