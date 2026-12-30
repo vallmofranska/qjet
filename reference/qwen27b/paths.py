@@ -227,6 +227,8 @@ def gguf_model_dir(gguf) -> pathlib.Path:
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
     gguf = pathlib.Path(gguf).resolve()
     title = gguf.name.removesuffix(".basalt") if gguf.suffix.lower() == ".basalt" else gguf.name.removesuffix(".gguf")
+    if gguf.suffix.lower() == ".basalt":
+        title += "-qwen4-v2"  # invalidate cached tokenizer configs with the text-only template
     return _made_dir("gguf", gguf, title, _write_gguf_dir)
 
 
