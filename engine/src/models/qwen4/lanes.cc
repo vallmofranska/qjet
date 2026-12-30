@@ -361,7 +361,14 @@ void Qwen4Model::lanes_share(int nd, int rows) {
   Q27_CUDA(cudaStreamSynchronize(s_));
   const int n = int(lanes_.size());
   // (ms of a step: a least-squares fit over 16..48 rows of 2..16 lanes, RTX 5090; a RAM expert's time by the rows)
-  constexpr float kT0 = 4.25f, kRow = 0.21f;
+  static const float kT0 = [] {
+    const char* e = getenv("QWEN4_SHARE_T0");
+    return (e && *e) ? strtof(e, nullptr) : 4.25f;
+  }();
+  static const float kRow = [] {
+    const char* e = getenv("QWEN4_SHARE_ROW");
+    return (e && *e) ? strtof(e, nullptr) : 0.21f;
+  }();
   const float row = kRow + (ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f);
   struct Row { float p; int z; };
   Row cand[kMaxLanes * DF::kDraft];
@@ -384,7 +391,11 @@ void Qwen4Model::lanes_share(int nd, int rows) {
     const float v = acc / (kT0 + row * float(n + i + 1));
     if (v > best) best = v, take = i + 1;
   }
-  const int unit = n <= 4 ? 2 : 4;
+  static const int unit_env = [] {
+    const char* e = getenv("QWEN4_SHARE_UNIT");
+    return (e && *e) ? atoi(e) : 0;
+  }();
+  const int unit = unit_env > 0 ? unit_env : (n <= 12 ? 4 : 8);
   take = std::min(nc, (n + take + unit - 1) / unit * unit - n);
   for (int i = 0; i < take; i++) lanes_[cand[i].z].D++;
   int r0 = 0;
@@ -417,7 +428,12 @@ void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<vo
   if (it == lgraphs_.end()) {
     lane_graph_new_ = true;
     ++lane_misses_;
-    if (lgraphs_.size() >= 128) {
+    static const size_t cap = [] {
+      const char* e = getenv("QWEN4_LANE_GRAPH_CAP");
+      int v = (e && *e) ? atoi(e) : 512;
+      return size_t(std::max(16, v));
+    }();
+    if (lgraphs_.size() >= cap) {
       // Only scan on a full-cache miss. Keep common layouts across request turnover.
       auto victim = std::min_element(lgraphs_.begin(), lgraphs_.end(),
                                     [](const auto& a, const auto& b) { return a.second.used < b.second.used; });

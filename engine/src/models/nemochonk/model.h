@@ -349,9 +349,11 @@ class NemoChonkModel {
   // Decode steps as CUDA graphs, by (part, rows, lanes, row pairs, len): captured the second time a shape is seen.
   struct StepGraph {
     int seen = 0;
+    uint64_t used = 0;
     cudaGraphExec_t exec = nullptr;
   };
   std::map<std::array<int, 5>, StepGraph> graphs_;
+  uint64_t graph_calls_ = 0;
   bool graphs_on_ = true;
   // Prefix cache
   CheckpointList<Checkpoint> ckpts_;

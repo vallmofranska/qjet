@@ -110,6 +110,7 @@ class RowReader {
   std::mutex split_mu_;
   std::condition_variable split_cv_;
   uint64_t split_gen_ = 0;  // (under split_mu_, as split_quit_)
+  int split_parts_ = 0;     // active parts for the current split_gen_
   bool split_quit_ = false;
   std::atomic<int> split_left_{0};
   bool direct_ = false;
