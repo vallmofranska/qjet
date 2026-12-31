@@ -372,4 +372,36 @@ int q27t_draft_rescore(const float* score, int T, int N, const float* h, const u
   return kernel([&] { draft_head_rescore(score, T, N, h, w, sf, alpha, vals, ids, ts()); });
 }
 
+// prefill_attention of T queries at pos0 over a global cache of pos0 + T keys, the keys and values stored by its KV type
+// codes (raw rows, page i = tokens 64 i ..). Host arrays: q, gate [T][kHeads][kHeadDim], out the same in BF16.
+int q27t_glimmer_prefill_attention(const float* q, const float* gate, int T, int pos0, const void* k, const void* v,
+                                   size_t kbytes, size_t vbytes, int ktype, int vtype, int fast, uint16_t* out) {
+  return kernel([&] {
+    using GM = glimmer::M;
+    const size_t n = size_t(T) * GM::kHeads * GM::kHeadDim;
+    std::vector<int32_t> pages((pos0 + T + kPageTokens - 1) / kPageTokens);
+    for (size_t i = 0; i < pages.size(); i++) pages[i] = int32_t(i);
+    std::vector<void*> mem;
+    auto dev = [&](const void* src, size_t bytes) {
+      void* p = nullptr;
+      Q27_CUDA(cudaMalloc(&p, bytes));
+      mem.push_back(p);
+      if (src) Q27_CUDA(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice));
+      return p;
+    };
+    glimmer::GKv kv;
+    kv.k = dev(k, kbytes), kv.v = dev(v, vbytes), kv.ktype = KvType(ktype), kv.vtype = KvType(vtype);
+    kv.pages = static_cast<int32_t*>(dev(pages.data(), pages.size() * 4));
+    auto* o = static_cast<bf16*>(dev(nullptr, n * 2));
+    const auto *dq = static_cast<float*>(dev(q, n * 4)), *dg = static_cast<float*>(dev(gate, n * 4));
+    Q27_CUDA(cudaDeviceSynchronize());  // (a copy from pageable memory may return before it lands; ts() does not wait)
+    glimmer::prefill_attention(dq, dg,
+                               GM::kHeads * GM::kHeadDim, T, pos0, 0, kv, o,
+                               static_cast<float*>(dev(nullptr, glimmer::prefill_attention_ws_bytes(T))), ts(), fast != 0);
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    Q27_CUDA(cudaMemcpy(out, o, n * 2, cudaMemcpyDeviceToHost));
+    for (void* p : mem) cudaFree(p);
+  });
+}
+
 }  // extern "C"

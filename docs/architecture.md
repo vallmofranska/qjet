@@ -894,8 +894,8 @@ When the batch changes, the engine uploads the current draft ring pointers along
 This lets requests in a different order reuse the same CUDA graph for a given shape. The cache evicts the least
 recently used shape when it reaches `GLIMMER_GRAPH_CAP`.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
-FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
-`nvfp4` both are widened to BF16). An INT8 KV cache (`KV_DTYPE=int8`) has a scale per row of 128 values (a
+FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, and with
+`nvfp4` the keys are also multiplied as stored, on the FP4 MMA, with the queries quantized to NVFP4). An INT8 KV cache (`KV_DTYPE=int8`) has a scale per row of 128 values (a
 key or a value of one KV head), and its attention multiplies integers in prefill and in decode: the queries are quantized
 to INT8 with a scale per row, Q K^T is a signed MMA over chunks of 64 keys, and P V takes the probabilities as unsigned 8-bit
 numbers, the scales of the value rows folded into them. The accumulators are exact 32-bit integers, and the sums over the

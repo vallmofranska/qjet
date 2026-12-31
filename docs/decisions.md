@@ -799,6 +799,11 @@ gate without an explicit decision, recorded below with its numbers.
   A chunk's blocks filled 6.02 waves of 170 SMs; keys split 4 : 4 : 1 with the long splits first end the seventh wave early. And
   the splits' partial results are BF16, not FP32: written and read back, they were up to 100 MB a layer. Unsplit tiles, which
   need none, were faster for 1,280 to 1,920 rows but slower for a whole chunk and twice as slow for a short one.
+- **Native FP4 prefill attention for the NVFP4 KV.** It ran on exact BF16 MMAs, so the smallest cache was the slowest to
+  prefill with. Q K^T now runs on the FP4 MMA as in P7-8 (B), and V is rounded to E4M3 in shared memory as in PU-26, without
+  a staging buffer. The first 192K tokens: 5,620 -> 8,480 tokens/s (FP8 KV 9,095, `fp8k_nvfp4v` 8,149; 600 W limit); KL to the
+  BF16 KV with exact MMAs 0.0790 -> 0.0846 (FP8 0.0771, `fp8k_nvfp4v` 0.0787). No gain: converting V in f16 pairs
+  (bit-identical), 16-byte copies of the 72-byte rows where they align (2% slower).
 - **PU-28: GGUF files.** The blocks run as they are, on the kernels Qwen3.8-27B's GGUFs use, instead of being requantized to NVFP4:
   the answers are then those of the file (KL to llama.cpp 0.0043), for 0.4 times the prefill speed. The vision tower's
   BF16 matrices are the exception, rounded to MXFP8: it takes 1.9 GB of host memory instead of 3.9, and the 70 image

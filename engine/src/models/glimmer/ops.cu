@@ -699,16 +699,17 @@ constexpr int kFKeys = kT == 7 ? 64 : kFK;   // keys of a chunk
 // significant bits, E4M3 holds 4), 6 the same KV converted to BF16, 7 INT8 KV on integer MMAs: as 3, with Q in INT8 with a
 // scale per row, S = the exact integer sums times the two rows' scales, and P times the values' scales in U8 with a
 // scale per row and chunk (i8_probs); chunks of 64 keys (half the barriers and sums to convert); the chunk's scales
-// follow its rows in the stage.
+// follow its rows in the stage. 8 NVFP4 KV with Q K^T on the native FP4 MMA (K as the cache stores it, Q quantized to
+// NVFP4 with a global scale per row, as Qwen3.8-27B's mode 3) and P V as 5.
 template <int kT>
-constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row of K: BF16, NVFP4, E4M3
+constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 || kT == 8 ? kD / 2 + kD / 16 : kD;  // a cache row of K: BF16, NVFP4, E4M3
 template <int kT>
 constexpr int kFRawV = kT == 5 || kT == 6 ? kD / 2 + kD / 16 : kFRaw<kT>;  // (of V)
 template <int kT>
 constexpr int kFStage = kFKeys<kT> * (kFRaw<kT> + kFRawV<kT> + (kT == 7 ? 2 * kI8Scale : 0));
 constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3 - 5)
 template <int kT>
-constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 || kT == 5 ? kFVt : kT == 7 ? 2 * kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
+constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 || kT == 5 || kT == 8 ? kFVt : kT == 7 ? 2 * kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
 
 // The split of a tile ending at bend: a global layer's at half the tile end past kFSplitMin; a sliding layer's at the
 // middle of its keys, past 1,568 (unsplit, the 2 x 32 x 16 CTAs of a 2,048-row chunk filled 3.01 waves of 170 SMs).
@@ -744,6 +745,10 @@ __device__ __forceinline__ uint32_t fswz(int row, int unit) { return row * kFRow
 // the softmax in base 2, P as 256 p in E4M3; a chunk's P V from zero, added to the rescaled O in FP32.
 __device__ __forceinline__ uint32_t f8swz(int row, int unit) { return row * kD + ((unit ^ (row & 7)) << 4); }
 __device__ __forceinline__ uint32_t f8vt(int d, int hh) { return uint32_t((2 * d + hh) ^ ((d >> 2) & 7)) << 4; }
+// kT 8: a stage's K as 32 rows of 64 code bytes, then their 8 block scales each. The same 16-byte unit of 8 rows is 128
+// consecutive bytes: aligned for ldmatrix (the cache's 72-byte rows are not) and without bank conflicts.
+__device__ __forceinline__ uint32_t f4k(int row, int unit) { return (row / 8) * 512 + unit * 128 + (row % 8) * 16; }
+constexpr int kF4Scales = kFK * kD / 2;
 __device__ __forceinline__ void cp_async8z(uint32_t smem, const void* g, bool ok) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem), "l"(g), "r"(ok ? 8 : 0));
 }
@@ -822,7 +827,8 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   extern __shared__ __align__(128) uint8_t fsm[];
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(fsm)), cbase = sbase + 2 * kStage;
   const int lead = pos0 % kFQ, ntiles = (lead + T + kFQ - 1) / kFQ;
-  constexpr bool kI8 = kT == 7, kF8 = (kT >= 3 && kT <= 5) || kI8;  // (kF8: 8-bit MMAs)
+  constexpr bool kI8 = kT == 7, kQ4 = kT == 8;
+  constexpr bool kF8 = (kT >= 3 && kT <= 5) || kI8 || kQ4;  // (8-bit MMAs; kQ4: for P V only)
   // Longest first: kI8 has the heads in x and the splits outermost.
   const int tile = ntiles - 1 - (kI8 ? int(blockIdx.y) % ntiles : int(blockIdx.x) / 2);
   const int split = kI8 ? int(blockIdx.y) / ntiles : int(blockIdx.x) % 2;
@@ -841,7 +847,15 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
 
   auto issue = [&](int c) {
     const uint32_t st = sbase + (c % 2) * kStage;
-    if constexpr (kT == 2) {  // (72-byte rows: 8-byte copies)
+    if constexpr (kQ4) {
+      for (int u = threadIdx.x; u < kFK * (kRaw / 8); u += kFWarps * 32) {
+        const int r = u / (kRaw / 8), col = u % (kRaw / 8), key = c * kFK + r;
+        const bool ok = key >= kbeg && key < kend;
+        const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
+        cp_async8z(st + (col < kD / 16 ? f4k(r, col / 2) + (col % 2) * 8 : kF4Scales + r * 8), kp + slot * kRaw + col * 8, ok);
+        cp_async8z(st + kFK * kRaw + r * kRawV + col * 8, vp + slot * kRawV + col * 8, ok);
+      }
+    } else if constexpr (kT == 2) {  // (72-byte rows: 8-byte copies)
       for (int u = threadIdx.x; u < kFK * (kRaw / 8); u += kFWarps * 32) {
         const int r = u / (kRaw / 8), col = u % (kRaw / 8), key = c * kFK + r;
         const bool ok = key >= kbeg && key < kend;
@@ -888,7 +902,50 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   const int ta = warp * 16 + r0, tb = ta + 8;
   uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
   float sq[2] = {1.f, 1.f};  // kF8: the rows' Q scales (times the softmax scale and log2 e)
-  if constexpr (kF8) {
+  uint32_t sfa[kD / 64] = {};  // kQ4: the 4 block scales of k-step st (row ta in even lane % 4, tb in odd)
+  if constexpr (kQ4) {
+    // Per row a global scale gs = amax / (6 x 448), per 16 dims sf = e4m3(amax_block / 6 / gs), codes rne_e2m1(x / (gs
+    // sf)). k-step st: a[0] / a[1] = rows ta / tb, dims 64 st + 8 t .. + 7, a[2] / a[3] the same + 32.
+    const int t = lane % 4;
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const int tt = q0 + (r ? tb : ta);
+      const bool in = tt >= 0 && tt < T;
+      const float* row = q + (int64_t(in ? tt : 0) * M::kHeads + h) * kD;
+      auto ld4 = [&](int d) { return in ? *reinterpret_cast<const float4*>(row + d) : make_float4(0.f, 0.f, 0.f, 0.f); };
+      float bm[kD / 16], mx = 0.f;
+#pragma unroll
+      for (int b = 0; b < kD / 16; b++) {
+        bm[b] = 0.f;
+#pragma unroll
+        for (int d = 0; d < 16; d += 4) {
+          const float4 v = ld4(16 * b + d);
+          bm[b] = fmaxf(bm[b], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+        mx = fmaxf(mx, bm[b]);
+      }
+      const float gs = mx * (1.f / (6.f * 448.f)), ig = gs > 0.f ? 1.f / gs : 0.f;
+      sq[r] = gs * rsqrtf(float(kD)) * 1.4426950408889634f;
+#pragma unroll
+      for (int st = 0; st < kD / 64; st++) {
+        uint32_t sfw = 0;
+#pragma unroll
+        for (int b = 0; b < 4; b++) {
+          const __nv_fp8_storage_t sfq =
+              __nv_cvt_float_to_fp8(bm[4 * st + b] * ig * (1.f / 6.f), __NV_SATFINITE, __NV_E4M3);
+          sfw |= uint32_t(sfq) << (8 * b);
+          if (t / 2 != b % 2) continue;  // (the lane's 8 dims are in blocks t / 2 and t / 2 + 2)
+          const float sf = float(__half(__nv_cvt_fp8_to_halfraw(sfq, __NV_E4M3)));
+          const float inv = sf > 0.f ? ig / sf : 0.f;
+          const float4 v0 = ld4(64 * st + 32 * (b / 2) + 8 * t), v1 = ld4(64 * st + 32 * (b / 2) + 8 * t + 4);
+          qa[st][2 * (b / 2) + r] =
+              uint32_t(cvt_e2m1x2(v0.x * inv, v0.y * inv)) | uint32_t(cvt_e2m1x2(v0.z * inv, v0.w * inv)) << 8 |
+              uint32_t(cvt_e2m1x2(v1.x * inv, v1.y * inv)) << 16 | uint32_t(cvt_e2m1x2(v1.z * inv, v1.w * inv)) << 24;
+        }
+        if (r == t % 2) sfa[st] = sfw;
+      }
+    }
+  } else if constexpr (kF8) {
     auto ld4 = [&](int t, int d) {
       if (q0 + t < 0 || q0 + t >= T) return make_float4(0.f, 0.f, 0.f, 0.f);
       return *reinterpret_cast<const float4*>(q + (int64_t(q0 + t) * M::kHeads + h) * kD + d);
@@ -1003,7 +1060,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
     }
     if constexpr (kF8) {
       // V^T: thread = (4 dims 4 dg .. 4 dg + 3, key group j, half hh); 4 words of V -> 4 words of V^T.
-      const uint32_t vraw = ks + kFK * kD;
+      const uint32_t vraw = ks + kFK * (kQ4 ? kRaw : kD);
       const int u = threadIdx.x, j = u & 3, dg = (u >> 2) & 31, hh = u >> 7;
       static_assert(kFWarps * 32 == 256 && kD == 128, "V^T: one 4-dim group, key group and half per thread");
 #pragma unroll
@@ -1012,7 +1069,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
 #pragma unroll
       for (int i = 0; i < 4; i++) {
         const int key = 32 * h32 + 16 * hh + 2 * j + (i & 1) + 8 * (i >> 1);
-        if constexpr (kT == 5) {  // (NVFP4 -> E4M3)
+        if constexpr (kT == 5 || kQ4) {  // (NVFP4 -> E4M3)
           uint32_t cb, sc;
           asm volatile("ld.shared.u16 %0, [%1];" : "=r"(cb) : "r"(vraw + key * kRawV + 2 * dg));
           asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sc) : "r"(vraw + key * kRawV + kD / 2 + dg / 4));
@@ -1092,7 +1149,22 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         }
       } else {
       float sc[4][4] = {};
-      if constexpr (kF8) {
+      if constexpr (kQ4) {
+        uint32_t sk[4][2];  // the block scales of keys 8 nt + r0
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+          asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(sk[nt][0]), "=r"(sk[nt][1])
+                       : "r"(ks + kF4Scales + (8 * nt + r0) * 8));
+#pragma unroll
+        for (int st = 0; st < kD / 64; st++)
+#pragma unroll
+          for (int p = 0; p < 2; p++) {
+            uint32_t b[4];
+            ldsm_x4(b, ks + f4k(16 * p + lr + 8 * (lm / 2), 2 * st + lm % 2));
+            mma_fp4_16864(sc[2 * p], qa[st], b, sfa[st], sk[2 * p][st]);
+            mma_fp4_16864(sc[2 * p + 1], qa[st], b + 2, sfa[st], sk[2 * p + 1][st]);
+          }
+      } else if constexpr (kF8) {
 #pragma unroll
         for (int kk = 0; kk < kD / 32; kk++)
 #pragma unroll
@@ -2135,7 +2207,7 @@ void prefill_attention(const float* q, const float* gate, int ldg, int T, int po
   else if (kv.ktype == KvType::BF16)
     fp8_mma && swa_type_ != KvType::BF16 ? launch(std::integral_constant<int, 4>()) : launch(std::integral_constant<int, 0>());
   else if (kv.ktype == KvType::NVFP4)
-    launch(std::integral_constant<int, 2>());
+    fp8_mma ? launch(std::integral_constant<int, 8>()) : launch(std::integral_constant<int, 2>());
   else if (kv.vtype == KvType::NVFP4)
     fp8_mma ? launch(std::integral_constant<int, 5>()) : launch(std::integral_constant<int, 6>());
   else

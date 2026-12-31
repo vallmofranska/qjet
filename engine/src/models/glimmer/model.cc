@@ -331,7 +331,7 @@ void GlimmerModel::configure() {
   attn_dec_on_ = !(ad && *ad == '0');
   const char* fa = getenv("GLIMMER_PREFILL_FA");  // (A/B: 0 = the CUDA-core prefill attention)
   prefill_fa_ = !(fa && *fa == '0');
-  const char* f8 = getenv("GLIMMER_ATTN_FP8");  // (FP8 KV: 0 = the keys converted to BF16 MMAs)
+  const char* f8 = getenv("GLIMMER_ATTN_FP8");  // (FP8 / NVFP4 KV: 0 = the keys converted to BF16 MMAs)
   prefill_f8_ = !(f8 && *f8 == '0');
   const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too, 1 = CUDA cores)
   gemv_on_ = !(e && *e == '0');
