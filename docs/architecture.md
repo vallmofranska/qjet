@@ -892,8 +892,8 @@ When the batch changes, the engine uploads the current draft ring pointers along
 This lets requests in a different order reuse the same CUDA graph for a given shape. The cache evicts the least
 recently used shape when it reaches `GLIMMER_GRAPH_CAP`.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
-FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
-`nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory
+FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, and with
+`nvfp4` the keys are also multiplied as stored, on the FP4 MMA, with the queries quantized to NVFP4), and the sliding layers round their BF16 keys and values to FP8 in shared memory
 for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`).
 
 **The drafter's candidates.** The drafter shares the target's LM head: 202,048 rows of 6,656, 756 MB in NVFP4, read once a
