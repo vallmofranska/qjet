@@ -541,7 +541,7 @@ void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors* ckpt, Pool& de
   Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "qwen35" &&
                 m.has("qwen35.embedding_length") && m["qwen35.embedding_length"].as_int() == kHidden &&
                 m.has("qwen35.block_count") && m["qwen35.block_count"].as_int() >= kLayers,
-            "the GGUF is not the Qwen3.8-27B text model (architecture qwen35, 5120 wide, 64 layers)");
+            "qwen35 GGUF dimensions do not match this build");
   gguf = true;
   auto lin = [&](const std::string& name, LinearQ& l, int v0 = -1, bool tiled_cols = false) {
     if (gg.info(name).ggml == 43) return gg_fp8(gg, name, dev, l, v0, tiled_cols);  // (F8_E4M3)

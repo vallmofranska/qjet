@@ -6,7 +6,7 @@
 #include "spec.h"
 
 namespace q27::ddims {
-constexpr int kHidden = 5120;
+constexpr int kHidden = dims::kHidden;
 constexpr int kHeads = 32;
 constexpr int kKvHeads = 8;
 constexpr int kHeadDim = 128;
