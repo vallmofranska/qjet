@@ -12,6 +12,8 @@ kv_pool_tokens = 135168
 state_host_cache = 2.0
 prefill_chunk = 2048
 kv_dtype = "fp8"
+# QJET_MTP=3 in the server's environment drafts with the checkpoint's MTP block (about 2x the decode speed, the same
+# text); it needs about 1.1 GiB more: set the budget to 11.
 vram_budget_gib = 9.5
 
 [request_defaults]

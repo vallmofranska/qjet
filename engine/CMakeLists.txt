@@ -107,6 +107,7 @@ qjet_add_model(q27 q27 qwen38_27b
   src/drafter/draft_head.cu
   src/drafter/draft.cc
   src/models/qwen38_27b/model.cc
+  src/models/qwen38_27b/mtp.cc
   src/models/qwen38_27b/capi.cc
 )
 

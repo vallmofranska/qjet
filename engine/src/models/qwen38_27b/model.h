@@ -126,8 +126,8 @@ class Model {
   // Tests of cut steps (P3-39): the running sequence's single steps draft `rows` (0: their verify width; more: that
   // many, the verify takes the first rows of them, eagerly).
   void spec_set_draft_rows(int rows) { spec_draft_rows_ = rows; }
-  bool has_draft() const { return draft_ != nullptr; }
-  int spec_block() const { return draft_ ? draft_->block() : 0; }
+  bool has_draft() const { return draft_ != nullptr || mtp_ > 0; }
+  int spec_block() const { return draft_ ? draft_->block() : mtp_ ? mtp_ + 1 : 0; }
   int last_step_block() const { return last_block_; }  // verify rows of the last spec_step (adaptive width, tree rows)
   // Rows of lane z's block in the last spec_step_lanes / spec_draft_lanes.
   int last_lane_block(int z) const { return z >= 0 && z < blr_.n ? blr_.rows(z) : 0; }
@@ -602,6 +602,18 @@ class Model {
 
   // Speculative decoding.
   std::unique_ptr<Draft> draft_;
+  // MTP (mtp.cc): drafted tokens a step (0: off), hidden inputs [prefill_chunk + 1][hidden], a saved row, the last
+  // position's final hidden state (sequence state), its position scalar, and a masked step's drafts.
+  int mtp_ = 0, mtp_drafted_ = 0;
+  bool mtp_kv_only_ = false;
+  float *mtp_h_ = nullptr, *mtp_save_ = nullptr, *mtp_hlast_ = nullptr;
+  int32_t* mtp_posd_ = nullptr;
+  int32_t mtp_ids_[16] = {};
+  int attn_layers_ = dims::kAttnLayers;  // KV layers (the MTP's is the last)
+  void mtp_pass(int T, int p0, bool kv_only);
+  void mtp_fill(int T);
+  void mtp_draft(int32_t* ids, int D);
+  int mtp_step(int32_t* out);
   bool verify_ = false;         // chunk() runs a verify block (GDN without state advance, replay first)
   int verify_paths_ = 1;        // draft tree paths of that block
   bf16* cap_ = nullptr;         // target hidden of layers 5 / 19 / 33 / 47 / 61: [rows][5][5120] (null: off)

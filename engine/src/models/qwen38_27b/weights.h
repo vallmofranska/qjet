@@ -79,6 +79,10 @@ class Weights {
   bool mlp8 = false;      // some MLPs are FP8 (LayerWeights::mlp8)
 
   std::vector<LayerWeights> layers;
+  // MTP (QJET_MTP; set before plan_gguf): the checkpoint's nextn layer as layers[kLayers], and its own tensors.
+  bool mtp = false;
+  LinearQ mtp_proj;
+  const bf16 *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_norm = nullptr;
   const bf16* final_norm = nullptr;
   LinearFp4 lm_head;   // (with lm_head8: its NVFP4 copy for the draft model, or empty)
   LinearFp8 lm_head8;  // an FP8 lm_head with per-channel scales (w null otherwise)

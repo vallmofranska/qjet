@@ -553,13 +553,15 @@ void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors* ckpt, Pool& de
     gg_job(gg, name, dev, reinterpret_cast<const void**>(dst), kind, v0, fx);
   };
   const int v0 = 2 * kKHeads * kKDim;  // (q | k | v: the v rows / channels)
-  layers.resize(kLayers);
-  for (int i = 0; i < kLayers; i++) {
+  const int blocks = kLayers + (mtp ? 1 : 0);
+  Q27_CHECK(!mtp || m["qwen35.block_count"].as_int() > kLayers, "QJET_MTP: the GGUF has no MTP block");
+  layers.resize(blocks);
+  for (int i = 0; i < blocks; i++) {
     auto& L = layers[i];
     const std::string b = "blk." + std::to_string(i) + ".";
     bf(b + "attn_norm.weight", &L.in_norm, 2, -1, 1);
     bf(b + "post_attention_norm.weight", &L.post_norm, 2, -1, 1);
-    if (is_attn(i)) {
+    if (i == kLayers || is_attn(i)) {
       lin(b + "attn_q.weight", L.attn.q);
       lin(b + "attn_k.weight", L.attn.k);
       lin(b + "attn_v.weight", L.attn.v);
@@ -590,6 +592,13 @@ void Weights::plan_gguf(const SafeTensors& gg, const SafeTensors* ckpt, Pool& de
     Q27_CHECK(L.gate_g.out == kInter && L.up_g.out == kInter && L.down_g.in == kInter, b + ": unexpected MLP shapes");
   }
   bf("output_norm.weight", &final_norm, 2, -1, 1);
+  if (mtp) {
+    const std::string b = "blk." + std::to_string(kLayers) + ".nextn.";
+    lin(b + "eh_proj.weight", mtp_proj);
+    bf(b + "enorm.weight", &mtp_enorm, 2, -1, 1);
+    bf(b + "hnorm.weight", &mtp_hnorm, 2, -1, 1);
+    bf(b + "shared_head_norm.weight", &mtp_norm, 2, -1, 1);
+  }
   gg_linear(gg, "output.weight", dev, lm_head_g);
   Q27_CHECK(lm_head_g.out == kVocab, "output.weight: unexpected vocabulary");
   if (fp4_head) {  // (as fp4_from_bf16, from the decoded blocks)

@@ -55,8 +55,14 @@ Model::Model(const Options& opt) : opt_(opt) {
     lm_ckpt_ = std::make_unique<SafeTensors>(lm);
   // (With a draft vocabulary the draft model reads the target's lm_head only to build its own head at load.)
   const bool draft_vocab = !opt.draft_dir.empty() && !env_path("Q27_DRAFT_VOCAB").empty();
+  if (const char* e = getenv("QJET_MTP"); e && atoi(e) > 0) {
+    Q27_CHECK(!own_gguf.empty() && opt.draft_dir.empty(), "QJET_MTP needs GGUF weights and no other drafter");
+    mtp_ = std::min(atoi(e), kSpecBlock - 1);
+    w_.mtp = true;
+    attn_layers_ = kAttnLayers + 1;
+  }
   if (!own_gguf.empty()) {
-    w_.plan_gguf(*ckpt_, nullptr, dev_weights_, host_weights_, !opt.draft_dir.empty(),
+    w_.plan_gguf(*ckpt_, nullptr, dev_weights_, host_weights_, !opt.draft_dir.empty() || mtp_,
                  draft_vocab ? &load_tmp_ : nullptr);
   } else if (const std::string gg = env_path("Q27_GGUF"); !gg.empty()) {
     // (config.json, generation_config.json and the vision tower still come from model_dir)
@@ -96,14 +102,14 @@ Model::Model(const Options& opt) : opt_(opt) {
   // Sequence state (a verify block writes up to 8 positions past the committed length).
   max_pages_ = int(ceil_div(opt.max_tokens + kSpecDepth, kPageTokens));
   kv_page_bytes_ = kv_slice_page_bytes<M27>(opt.kv_type);
-  kv_slices_ = kAttnLayers * kv_slices_per_layer(opt.kv_type);
+  kv_slices_ = attn_layers_ * kv_slices_per_layer(opt.kv_type);
   // Pages per KV block: a block's slice spans 2 MiB at least (Q27_KV_BLOCK: another size, for A/B).
   kv_block_ = int(ceil_div(size_t(2) << 20, kv_page_bytes_));
   if (const char* e = getenv("Q27_KV_BLOCK"); e && atoi(e) > 0) kv_block_ = atoi(e);
   cache_on_ = opt.state_cache_gib > 0;
   conv_bytes_ = size_t(kGdnLayers) * kConvDim * (kConvK - 1) * sizeof(float);
   ssm_bytes_ = size_t(kGdnLayers) * kVHeads * kKDim * kVDim * sizeof(float);
-  const bool spec = !opt.draft_dir.empty();
+  const bool spec = !opt.draft_dir.empty() || mtp_;
   size_t o_conv = state_.add("conv", conv_bytes_), o_ssm = state_.add("ssm", ssm_bytes_);
   size_t o_ssm2 = spec ? state_.add("ssm (second buffer)", ssm_bytes_) : 0;
   size_t o_pt = state_.add("page table", max_pages_ * sizeof(int32_t));
@@ -114,7 +120,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   size_t o_rep = 0, o_par = 0, o_nc = 0, o_rng = 0, o_idv = 0, o_blk = 0, o_tv = 0, o_ti = 0, o_cap = 0, o_hist = 0,
          o_lk = 0, o_tree = 0, o_cpath = 0, o_sbuf = 0, o_kvl = 0, o_bud = 0;
   // Lanes of a batched step (P6-10; MAX_SEQS with a draft model).
-  const int lanes = spec && opt.park_slots > 0 ? std::min(kMaxLanes, opt.park_slots + 1) : 1;
+  const int lanes = spec && !mtp_ && opt.park_slots > 0 ? std::min(kMaxLanes, opt.park_slots + 1) : 1;
   if (spec) {
     rep_rows_ = std::max(kVerifyMaxT, batch_row_budget(lanes));
     o_rep = state_.add("gdn verify inputs", 2 * kGdnLayers * rep_rows_ * kRepTokenFloats * sizeof(float));
@@ -126,10 +132,15 @@ Model::Model(const Options& opt) : opt_(opt) {
     o_tree = state_.add("spec tree", sizeof(SpecTree));
     o_cpath = state_.add("spec commit path", kSpecDepth * 4);
     o_sbuf = state_.add("gdn state buffer", 4);
-    o_kvl = state_.add("kv layer table", kAttnLayers * sizeof(KvLayer));
+    o_kvl = state_.add("kv layer table", attn_layers_ * sizeof(KvLayer));
     o_blk = state_.add("spec block ids", kSpecBlock * 4);
     o_hist = state_.add("token history", size_t(max_pages_) * kPageTokens * 4);
     o_lk = state_.add("lookup match", 4);
+  }
+  size_t o_mhl = 0, o_mpd = 0, o_mh = 0, o_msv = 0;
+  if (mtp_) {
+    o_mhl = state_.add("mtp hidden", kHidden * sizeof(float));
+    o_mpd = state_.add("mtp position", 4);
   }
   // Batched steps (P6-10): the step scalars and page tables of up to MAX_SEQS lanes.
   size_t o_bsc = 0, o_bpt = 0, o_brng = 0, o_btree = 0;
@@ -199,12 +210,17 @@ Model::Model(const Options& opt) : opt_(opt) {
     const int vrows = std::max(kTreeMax, batch_row_budget(lanes));  // verify rows (a tree, or a batched step)
     o_tv = act_.add("spec top-k values", size_t(vrows) * 64 * 4);
     o_ti = act_.add("spec top-k ids", size_t(vrows) * 64 * 4);
-    o_cap = act_.add("draft context features", size_t(Tc) * ddims::kCtxFeatures * kHidden * 2);
-    draft_ = std::make_unique<Draft>(opt.draft_dir, dev_weights_, act_, host_weights_, int(Tc), lanes);
+    if (mtp_) {
+      o_mh = act_.add("mtp hidden inputs", size_t(Tc + 1) * kHidden * sizeof(float));
+      o_msv = act_.add("mtp saved row", kHidden * sizeof(float));
+    } else {
+      o_cap = act_.add("draft context features", size_t(Tc) * ddims::kCtxFeatures * kHidden * 2);
+      draft_ = std::make_unique<Draft>(opt.draft_dir, dev_weights_, act_, host_weights_, int(Tc), lanes);
+    }
   }
 
   // Prefix cache: a device staging copy of one checkpoint and the pinned host slots.
-  ckpt_bytes_ = ssm_bytes_ + conv_bytes_ + (draft_ ? 2 * draft_->ring_layers_bytes() : 0);
+  ckpt_bytes_ = ssm_bytes_ + conv_bytes_ + (draft_ ? 2 * draft_->ring_layers_bytes() : 0) + (mtp_ ? kHidden * sizeof(float) : 0);
   size_t o_stage = 0;
   int slots = 0;
   if (cache_on_) {
@@ -300,7 +316,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   }
 
   kv_base_ = kv_.at<char>(o_kv);
-  for (int l = 0; l < kAttnLayers; l++)
+  for (int l = 0; l < attn_layers_; l++)
     if (kv_slices_per_layer(opt.kv_type) == 1)
       kv_layers_.push_back({kv_page(0, l), kv_page(0, l) + kv_v_offset<M27>(opt.kv_type)});
     else
@@ -366,13 +382,34 @@ Model::Model(const Options& opt) : opt_(opt) {
     cpath_ = state_.at<int32_t>(o_cpath);
     sbuf_ = state_.at<int32_t>(o_sbuf);
     kv_layers_dev_ = state_.at<KvLayer>(o_kvl);
-    draft_->choice.tree = tree_;
-    Q27_CUDA(cudaMemset(cpath_, 0, kSpecDepth * 4));
+    if (draft_) draft_->choice.tree = tree_;
+    Q27_CUDA(cudaMemset(tree_, 0, sizeof(SpecTree)));
+    if (mtp_) {  // (the draft tree of a chain: row r at depth r, behind rows 0 .. r - 1; mtp_step sets its leaf)
+      std::vector<uint8_t> t(sizeof(SpecTree), 0);
+      auto* tr = reinterpret_cast<SpecTree*>(t.data());
+      tr->npaths = 1;
+      for (int r = 0; r < kSpecBlock; r++) {
+        tr->depth[r] = int8_t(r);
+        for (int i = 0; i <= r; i++) tr->path[r][i] = int8_t(i);
+      }
+      Q27_CUDA(cudaMemcpy(tree_, t.data(), t.size(), cudaMemcpyHostToDevice));
+      int32_t path[kSpecBlock];  // (every accepted path: the chain's first rows)
+      for (int r = 0; r < kSpecBlock; r++) path[r] = r;
+      Q27_CUDA(cudaMemcpy(cpath_, path, sizeof path, cudaMemcpyHostToDevice));
+    }
+    if (!mtp_) Q27_CUDA(cudaMemset(cpath_, 0, kSpecDepth * 4));
     lk_best_ = state_.at<uint32_t>(o_lk);
     Q27_CUDA(cudaMemset(lk_best_, 0, 4));
     tv_ = act_.at<float>(o_tv), ti_ = act_.at<int32_t>(o_ti);
-    cap_buf_ = act_.at<bf16>(o_cap);
-    draft_->bind();
+    if (mtp_) {
+      mtp_h_ = act_.at<float>(o_mh), mtp_save_ = act_.at<float>(o_msv);
+      mtp_hlast_ = state_.at<float>(o_mhl), mtp_posd_ = state_.at<int32_t>(o_mpd);
+      cap_buf_ = reinterpret_cast<bf16*>(mtp_h_);  // (only its being non-null counts: a spec prefill)
+      log("MTP speculative decoding: %d drafted tokens a step", mtp_);
+    } else {
+      cap_buf_ = act_.at<bf16>(o_cap);
+      draft_->bind();
+    }
     std::vector<int32_t> blk(kSpecBlock, ddims::kMaskId);
     Q27_CUDA(cudaMemcpy(block_ids_, blk.data(), blk.size() * 4, cudaMemcpyHostToDevice));
     Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&spec_out_), 2 * sizeof(SpecOut), cudaHostAllocMapped));
@@ -618,11 +655,12 @@ void Model::reset() {
   Q27_CUDA(cudaMemsetAsync(rope_delta_, 0, sizeof(int32_t), s_));
   mm_spans_.clear();
   mpos_on_ = false;
-  if (draft_) {
+  if (draft_ || mtp_) {
     Q27_CUDA(cudaMemsetAsync(par_, 0, 4, s_));
     Q27_CUDA(cudaMemsetAsync(ncommit_, 0, 4, s_));
     Q27_CUDA(cudaMemsetAsync(sbuf_, 0, 4, s_));
-    draft_->reset(s_);
+    if (draft_) draft_->reset(s_);
+    if (mtp_) Q27_CUDA(cudaMemsetAsync(mtp_hlast_, 0, kHidden * sizeof(float), s_));
   }
   spec_pending_ = false;
   release_seq();
@@ -816,6 +854,8 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
       Q27_CUDA(cudaMemcpyAsync(draft_->ring_k(), src + ssm_bytes_ + conv_bytes_, rb, cudaMemcpyHostToDevice, s_));
       Q27_CUDA(cudaMemcpyAsync(draft_->ring_v(), src + ssm_bytes_ + conv_bytes_ + rb, rb, cudaMemcpyHostToDevice, s_));
     }
+    if (mtp_)
+      Q27_CUDA(cudaMemcpyAsync(mtp_hlast_, src + ssm_bytes_ + conv_bytes_, kHidden * sizeof(float), cudaMemcpyHostToDevice, s_));
     Q27_CUDA(cudaStreamSynchronize(s_));
     ring_valid_ = best->ring;
     // If KV pages were spilled to host RAM (QJET_KV_RAM_GIB), bring them back into VRAM first.
@@ -1139,7 +1179,7 @@ bool Model::fused(int T) const { return !w_.gguf && (batch_n_ ? kSpecBlock : T) 
 
 // Captured target features for the draft: the input of layer i is the output of layer i - 1.
 bf16* Model::cap_for(int i) const {
-  if (!cap_) return nullptr;
+  if (!cap_ || !draft_) return nullptr;
   for (int f = 0; f < ddims::kCtxFeatures; f++)
     if (draft_->ctx_layer(f) + 1 == i) return cap_ + f * kHidden;
   return nullptr;
@@ -1278,6 +1318,7 @@ void Model::attn(int i, int T) {
   if (!skip("attn"))
     attn_prep<M27>(qg, ldq, k, v, ldkv, A.q_norm, A.k_norm, T, pos_dev_, kv, opt_.kv_type, page_table_, v_, s_, tree,
               {rope_delta_, mpos_on_ && !verify_ ? mpos_ : nullptr});
+  if (mtp_kv_only_) return;
   mark("attn core");
   if (skip("attn")) {
   } else if (T <= kDecodeMaxT) {
@@ -1632,7 +1673,7 @@ void Model::penalty_init(const int32_t* ids, int n) {
 }
 
 int Model::prefill(const int32_t* ids, int n, int budget, bool spec) {
-  Q27_CHECK(!spec || draft_, "prefill: no draft model loaded");
+  Q27_CHECK(!spec || draft_ || mtp_, "prefill: no draft model loaded");
   spec_flush();
   cap_ = spec ? cap_buf_ : nullptr;
   int done = 0;
@@ -1663,7 +1704,9 @@ int Model::prompt_chunks(const int32_t* ids, int n, int budget, bool keep_tail, 
     chunk(ids_, T);
     // spec_begin: the draft's context for the positions in its window before the end of the prompt
     // and before every checkpoint.
-    if (cap_) {
+    if (cap_ && mtp_) {
+      mtp_fill(T);
+    } else if (cap_) {
       int target = end;
       for (int32_t p : plan_)
         if (p >= pos_ + T) {
@@ -1827,7 +1870,7 @@ void Model::spec_flush() {
 }
 
 int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, int max_new) {
-  Q27_CHECK(draft_, "spec_begin: no draft model loaded");
+  Q27_CHECK(draft_ || mtp_, "spec_begin: no draft model loaded");
   if (determ_) seed &= ~kUnkeyed;  // (plain decoding's tokens, seed or not)
   spec_flush();
   cap_ = cap_buf_;
@@ -1857,6 +1900,7 @@ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, ui
   Q27_CUDA(cudaStreamSynchronize(s_));
   spec_smp_ = smp;
   if (!smp.ignore_eos) std::copy(stop_, stop_ + 2, spec_smp_.stop);
+  if (mtp_) return first;
   if (spec_smp_.paths <= 0) spec_smp_.paths = spec_paths_;
   if (draft_->block() > ddims::kBlock) spec_smp_.paths = 1;  // (see configure)
   if (spec_smp_.masked) spec_smp_.paths = 1;  // (the host masks a chain's rows)
@@ -1946,6 +1990,7 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
 }
 
 int Model::spec_step(int32_t* out, bool allow_ahead) {
+  if (mtp_) return mtp_step(out);
   Q27_CHECK(draft_, "spec_step: no draft model loaded");
   batch_exit();
   // A step not launched ahead takes the width decided after the step before the last (block_due): a step launched
@@ -2157,6 +2202,18 @@ void Model::spec_part(const SpecSampling& smp, int part) {
 }
 
 void Model::spec_draft(int32_t* chain) {
+  if (mtp_) {
+    Q27_CHECK(spec_smp_.masked, "spec_draft: not a masked sequence");
+    batch_exit();
+    Q27_CHECK(pos_ + mtp_ + 1 <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
+    ensure_pages(pos_ + mtp_ + 1);
+    std::fill(mtp_ids_, mtp_ids_ + kSpecBlock, -1);
+    mtp_drafted_ = mtp_;
+    mtp_draft(mtp_ids_, mtp_drafted_);
+    memcpy(chain, mtp_ids_, sizeof mtp_ids_);
+    spec_drafted_ = true;
+    return;
+  }
   Q27_CHECK(draft_ && spec_smp_.masked, "spec_draft: not a masked sequence");
   batch_exit();
   const SpecSampling smp = spec_smp_;
@@ -2177,7 +2234,7 @@ void Model::spec_set_masked(int area) {
   if (area < 0) spec_flush();
   smp.masked = true, smp.paths = 1, smp.tree = 0;
   smp.extend = smp.ext = smp.ext_next = smp.ext_due = smp.ext_prev = smp.ext_wait = smp.ext_fails = 0;
-  smp.block = smp.block_next = smp.block_due = draft_->block();  // (a masked chain keeps the full block: the host masks its rows)
+  if (draft_) smp.block = smp.block_next = smp.block_due = draft_->block();  // (a masked chain keeps the full block: the host masks its rows)
   smp.stop[2] = -1;  // (the reasoning has ended)
 }
 
@@ -2233,6 +2290,7 @@ std::vector<Model::Region> Model::seq_regions(char* area) const {
     r.push_back({draft_->ring_k(), area + ssm_bytes_ + conv_bytes_, rb});
     r.push_back({draft_->ring_v(), area + ssm_bytes_ + conv_bytes_ + rb, rb});
   }
+  if (mtp_) r.push_back({mtp_hlast_, area + ssm_bytes_ + conv_bytes_, kHidden * sizeof(float)});
   return r;
 }
 

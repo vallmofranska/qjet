@@ -180,7 +180,8 @@ class Scheduler:
         self.engine = Engine(cfg["model"], max_tokens=cfg["max_tokens"], prefill_chunk=cfg["prefill_chunk"],
                              kv_dtype=cfg["kv_dtype"], draft=cfg.get("draft"))
         self.disk = diskcache.opened(self.engine, cfg, q27lib.LIB_PATH, log)
-        self.spec = cfg.get("draft") is not None and self.engine.has_draft
+        # (QJET_MTP: the engine drafts with the checkpoint's own MTP block, without a draft model's files)
+        self.spec = (cfg.get("draft") is not None or os.environ.get("QJET_MTP", "0") != "0") and self.engine.has_draft
         # What depends on the model comes from the engine (EngineInfo in engine/src/common/capi.h has the meanings).
         # Draft tokens are reported as a step's verified rows but the first, where that is what was drafted.
         self.info = self.engine.info()
