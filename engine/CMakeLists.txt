@@ -92,6 +92,12 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/capi.cc
 )
 
+option(QJET_AJAX_9B "Specialize q27 for Ajax 9B in a separate build directory" OFF)
+if(QJET_AJAX_9B)
+  target_compile_definitions(q27 PRIVATE QJET_AJAX_9B)
+  set_source_files_properties(src/common/kernels.cu PROPERTIES COMPILE_DEFINITIONS QJET_AJAX_9B)
+endif()
+
 # Qwen4 (GGUF architecture qwen4exp; config.json model_type qwen4_moe): libqwen4.so / qwen4.dll.
 qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/ops.cu

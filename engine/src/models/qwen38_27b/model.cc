@@ -28,6 +28,10 @@ Model::Model(const Options& opt) : opt_(opt) {
   // The checkpoint: a model directory (safetensors; Q27_GGUF: the text model from that GGUF instead), or a GGUF of the
   // model (gguf_of: everything from it, the vision tower from its mmproj GGUF).
   const std::string own_gguf = gguf_of(opt.model_dir);
+#ifdef QJET_AJAX_9B
+  Q27_CHECK(!own_gguf.empty() && !opt.lora.empty() && opt.draft_dir.empty(),
+            "Ajax requires GGUF weights, its LoRA adapter and spec=none");
+#endif
   ckpt_ = std::make_unique<SafeTensors>(own_gguf.empty() ? opt.model_dir : own_gguf);
   // End-of-sequence ids (speculative steps end at an accepted one): generation_config.json, else the GGUF's
   // end-of-turn token and <|endoftext|>.

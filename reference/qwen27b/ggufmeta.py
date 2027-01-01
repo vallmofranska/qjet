@@ -20,6 +20,7 @@ import io
 import json
 import pathlib
 import re
+import os
 import struct
 
 GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
@@ -331,6 +332,10 @@ def check(kv, tensors):
         skip = "blk.40."  # (the MTP layer, if any, is read from llama.cpp's MTP file)
         floats = QWEN4_FLOATS
         tensors = {n: t for n, t in tensors.items() if n != QWEN4_TABLE}
+    elif arch == "qwen35" and dims[0] == 4096 and dims[1] in (32, 33) and os.environ.get("QJET_AJAX_9B") == "1":
+        if split > 1 or kv.get("qwen35.feed_forward_length") != 12288:
+            return "Ajax requires a single 9B GGUF with intermediate size 12288"
+        skip, floats = "blk.32.", None
     elif arch == "qwen35" and dims[0] == 5120 and dims[1] in (64, 65):
         if split != 1:
             return f"split into {split} files, which the engine does not read for Qwen3.8-27B " \

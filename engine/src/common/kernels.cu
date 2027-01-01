@@ -17,6 +17,13 @@
 
 namespace q27 {
 namespace {
+#ifdef QJET_AJAX_9B
+constexpr int kValueHeads = 32;
+#else
+constexpr int kValueHeads = 48;
+#endif
+constexpr int kAbPairs = kValueHeads / 8;
+
 
 __global__ void embed_gather_kernel(const bf16* table, const int32_t* ids, int D, float* out, const bf16* mm,
                                     int vocab) {
@@ -133,9 +140,9 @@ __global__ void quant_q8_1_kernel(const float* x, const float* up, int64_t ld, i
   float v[16] = {};
   if (live) {
     int col = h * 16;
-    if constexpr (kVtiled) {  // output head P = j * 16 + g reads grouped head g * 3 + j
+    if constexpr (kVtiled) {  // output head P = j * 16 + g reads grouped head g * (value heads / 16) + j
       const int P = col / 128;
-      col = ((P % 16) * 3 + P / 16) * 128 + col % 128;
+      col = ((P % 16) * (kValueHeads / 16) + P / 16) * 128 + col % 128;
     }
     load16(x + row * ld + col, v);
     if constexpr (kSilu) {
@@ -311,7 +318,7 @@ __global__ void linear_bf16_pair_kernel(const float* x, const bf16* wa, const bf
 // outputs (a | b), 12 warps = 2 token tiles x 6 pairs of n8 tiles, K in 64-wide cp.async stages.
 // Each output accumulates over k in order regardless of where its row sits, so rows do not depend on
 // T or on the other rows.
-constexpr int kAbTok = 32, kAbN = 96, kAbK = 64, kAbWarps = 12;
+constexpr int kAbTok = 32, kAbN = 2 * kValueHeads, kAbK = 64, kAbWarps = 2 * kAbPairs;
 constexpr int kAbXBytes = kAbTok * kAbK * 4, kAbWBytes = kAbN * kAbK * 2, kAbStage = kAbXBytes + kAbWBytes;
 
 __global__ void __launch_bounds__(kAbWarps * 32) linear_bf16_pair_tc_kernel(const float* x, const bf16* wa,
@@ -388,7 +395,7 @@ __global__ void __launch_bounds__(kAbWarps * 32) linear_bf16_pair_tc_kernel(cons
 // running all of K was a chain of 80 stages (~0.9 us each, mostly MMA and load latency at 6 warps per SM)
 // whatever the pipeline depth: 77 us for one layer of 2,048 tokens. The split is fixed, so rows do not
 // depend on T or on the other rows.
-constexpr int kAb2Mt = 1, kAb2Tok = 16 * kAb2Mt, kAb2Warps = 6 * kAb2Mt, kAb2Stages = 3, kAb2Split = 4;
+constexpr int kAb2Mt = 1, kAb2Tok = 16 * kAb2Mt, kAb2Warps = kAbPairs * kAb2Mt, kAb2Stages = 3, kAb2Split = 4;
 constexpr int kAb2XBytes = kAb2Tok * kAbK * 4, kAb2Stage = kAb2XBytes + kAbWBytes + kAbK * 2,
               kAb2Smem = kAb2Stages * kAb2Stage;  // x, w, the RMSNorm weights (rstd != null)
 static_assert(kAb2Tok * kAbN * 4 <= kAb2Smem, "partial sums reuse the stages");
@@ -406,7 +413,7 @@ __global__ void __launch_bounds__(kAb2Warps * 32) linear_bf16_pair_tc2_kernel(co
   cg::cluster_group cluster = cg::this_cluster();
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(ab2_smem));
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  const int mt = warp / 6, p = warp % 6;  // warp: tokens 16 mt.., n8 tiles 2p, 2p + 1
+  const int mt = warp / kAbPairs, p = warp % kAbPairs;  // warp: tokens 16 mt.., n8 tiles 2p, 2p + 1
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int t0 = blockIdx.x / kAb2Split * kAb2Tok, part = blockIdx.x % kAb2Split;
   const int nk = K / kAbK / kAb2Split, kt0 = part * nk;
@@ -637,7 +644,7 @@ void quant_q8_1(const float* x, int64_t ld, int T, int K, int8_t* q, float2* ds,
 
 void quant_q8_1_vtiled(const float* x, int64_t ld, int T, int8_t* q, float2* ds, cudaStream_t s) {
   if (T == 0) return;
-  constexpr int K = 48 * 128;
+  constexpr int K = kValueHeads * 128;
   Q27_CHECK(ld % 4 == 0, "quant_q8_1_vtiled: unaligned rows");
   const int64_t n = int64_t(T) * (K / 16);
   launch_pdl(quant_q8_1_kernel<false, true>, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, x,
@@ -741,7 +748,7 @@ void linear_bf16_pair(const float* x, const bf16* wa, const bf16* wb, int T, int
   Q27_CHECK(K % 256 == 0, "linear_bf16_pair: K must be a multiple of 256");
   if (T == 0) return;
   if (T > 8) {
-    Q27_CHECK(2 * N == kAbN, "linear_bf16_pair: N must be 48 for T > 8");
+    Q27_CHECK(2 * N == kAbN, "linear_bf16_pair: N must match the compiled value-head count for T > 8");
     const char* e = qjet_env("QJET_AB_TC");  // read per call
     if (!(e && *e) || atoi(e) != 1) {
       static bool init = [] {

@@ -7,18 +7,26 @@ namespace q27 {
 
 // Qwen3.8-27B (text). The loader checks config.json against these values.
 struct Qwen38_27B {
+#ifdef QJET_AJAX_9B
+  static constexpr int kHidden = 4096;
+  static constexpr int kLayers = 32;
+  static constexpr int kInter = 12288;
+  static constexpr int kHeads = 16;
+  static constexpr int kVHeads = 32;
+#else
   static constexpr int kHidden = 5120;
-  static constexpr int kVocab = 248320;
   static constexpr int kLayers = 64;
-  static constexpr int kInter = 17408;     // MLP intermediate
-  static constexpr int kHeads = 24;        // attention query heads
+  static constexpr int kInter = 17408;
+  static constexpr int kHeads = 24;
+  static constexpr int kVHeads = 48;
+#endif
+  static constexpr int kVocab = 248320;
   static constexpr int kKvHeads = 4;
   static constexpr int kHeadDim = 256;
   static constexpr int kRotaryDim = 64;    // partial RoPE: the first 64 dims of each head
   static constexpr float kRopeTheta = 1e7f;
   static constexpr float kEps = 1e-6f;
   static constexpr int kKHeads = 16;       // GDN key heads
-  static constexpr int kVHeads = 48;       // GDN value heads
   static constexpr int kKDim = 128;
   static constexpr int kVDim = 128;
   static constexpr int kConvK = 4;
