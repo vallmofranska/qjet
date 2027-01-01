@@ -1,0 +1,17 @@
+[model]
+weights = "/path/to/ajax/ajax-base-Q4_K_M.gguf"
+lora = "/path/to/ajax/ajax-adapter-f32.gguf"
+vision = "fp8"
+mmproj = "/path/to/ajax/mmproj-BF16.gguf"
+spec = "none"
+served_model_name = "ajax-9b-qjet"
+[engine]
+max_tokens = 65536
+max_seqs = 2
+prefill_chunk = 2048
+kv_dtype = "fp8"
+vram_budget_gib = 9.5
+
+[request_defaults]
+temperature = 1.0
+top_p = 0.95

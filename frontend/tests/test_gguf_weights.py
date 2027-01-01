@@ -510,3 +510,15 @@ def test_the_tested_gguf():
         assert fingerprint(own) == fingerprint(paths.engine_target("gdnfp4"))
     except FileNotFoundError:
         pass
+
+
+def test_ajax_opt_in(monkeypatch):
+    header = {"general.architecture": "qwen35", "qwen35.embedding_length": 4096,
+              "qwen35.block_count": 33, "qwen35.feed_forward_length": 12288}
+    monkeypatch.delenv("QJET_AJAX_9B", raising=False)
+    assert ggufmeta.check(header, {})
+    monkeypatch.setenv("QJET_AJAX_9B", "1")
+    assert ggufmeta.check(header, {"blk.32.extra": (999, ())}) is None
+    assert ggufmeta.check(header, {"blk.31.extra": (999, ())})
+    assert ggufmeta.check({**header, "split.count": 2}, {})
+    assert ggufmeta.check({**header, "qwen35.feed_forward_length": 17408}, {})
