@@ -8,6 +8,8 @@ served_model_name = "ajax-9b-qjet"
 [engine]
 max_tokens = 65536
 max_seqs = 2
+kv_pool_tokens = 135168
+state_host_cache = 2.0
 prefill_chunk = 2048
 kv_dtype = "fp8"
 vram_budget_gib = 9.5
